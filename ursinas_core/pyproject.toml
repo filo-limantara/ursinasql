@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ursinas-core"
+version = "0.1.0"
+description = "UrsinaSQL Micro-Kernel: Control Plane, Relational Catalog, VFS & DI Registry"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{name = "Filo Limantara"}]
+dependencies = [
+    "solidthon>=0.1.0",
+    "numpy>=1.24.0",
+    "pandas>=1.5.0"
+]
+
+[tool.setuptools]
+package-dir = {"ursinas_core" = "."}
+
+[tool.setuptools.package-data]
+ursinas_core = ["*.py", "*/*.py"]

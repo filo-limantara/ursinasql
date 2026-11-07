@@ -1,0 +1,18 @@
+{
+    "total_rows": 10,
+    "vector_dim": 64,
+    "n_cores_partitions": 2,
+    "partition_sizes": {
+        "0": 2720,
+        "1": 0
+    },
+    "lexical_partition_sizes": {
+        "0": 0,
+        "1": 0
+    },
+    "provable_radii": [
+        999.0,
+        999.0
+    ],
+    "reshard_threshold": 104857600
+}

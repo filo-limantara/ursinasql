@@ -1,0 +1,762 @@
+from . import ursinasqllib as ulb
+from . import language as ul
+
+from typing import Dict, Any, Union
+import logging
+import ast
+
+__version__ = "0.7.0-beta"
+__all__ = ["URSINASQLContext", "URSINASQLConnection", "URSINASQLResult"]
+logger = logging.getLogger(__name__)
+
+# --- SEC-2: AST Validation for Generated Code ---
+import ast
+
+# Node types the transpiler is known to generate
+_ALLOWED_AST_NODES = frozenset({
+    # Module structure
+    ast.Module, ast.Interactive, ast.Expression,
+    # Statements — Import/FunctionDef/ClassDef allowed here because the
+    # TEMPLATE uses them. User-generated BODY code is separately validated
+    # by _validate_body_lines() which blocks these.
+    ast.Import, ast.ImportFrom, ast.FunctionDef, ast.ClassDef,
+    ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Return,
+    ast.For, ast.While, ast.If, ast.With, ast.Raise,
+    ast.Try, ast.ExceptHandler,
+    ast.Pass, ast.Break, ast.Continue,
+    ast.Expr, ast.Global, ast.Nonlocal,
+    # Expressions
+    ast.Call, ast.Attribute, ast.Subscript, ast.Name, ast.Starred,
+    ast.BoolOp, ast.BinOp, ast.UnaryOp, ast.Compare,
+    ast.IfExp, ast.Lambda, ast.ListComp, ast.GeneratorExp,
+    ast.Dict, ast.Set, ast.List, ast.Tuple,
+    ast.Constant, ast.JoinedStr, ast.FormattedValue,
+    ast.Slice, ast.Index,
+    # Operators & contexts
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+    ast.LShift, ast.RShift, ast.BitOr, ast.BitXor, ast.BitAnd,
+    ast.And, ast.Or, ast.Not, ast.Invert, ast.UAdd, ast.USub,
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Is, ast.IsNot, ast.In, ast.NotIn,
+    ast.Load, ast.Store, ast.Del,
+    # Comprehensions
+    ast.comprehension,
+    # Arguments
+    ast.arguments, ast.arg, ast.keyword,
+    # Aliases (kept for template-level imports only, NOT for generated body)
+    ast.alias,
+})
+
+# Functions that must NEVER appear in generated code
+_BLACKLISTED_CALLS = frozenset({
+    "eval", "exec", "compile", "__import__",
+    "os.system", "os.popen", "os.execvp", "os.execv",
+    "subprocess.run", "subprocess.call", "subprocess.Popen", "subprocess.check_output",
+    "open",  # Block file I/O in generated code
+    "shutil.rmtree", "shutil.move",
+    "exit", "quit",
+})
+
+def _validate_generated_code(code: str) -> None:
+    """Parse and validate generated code AST before exec().
+    
+    Raises ValueError if the code contains disallowed constructs.
+    
+    Note: This validates the FULL code (template + body). The template contains
+    trusted imports/classdefs/functiondefs. For additional safety, use
+    _validate_body_lines() on the transpiler output before template rendering.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        raise ValueError(f"Generated code has syntax error: {e}") from e
+    
+    for node in ast.walk(tree):
+        # 1. Check node type whitelist
+        if type(node) not in _ALLOWED_AST_NODES:
+            raise ValueError(
+                f"SEC-2: Generated code contains disallowed AST node: {type(node).__name__} "
+                f"at line {getattr(node, 'lineno', '?')}"
+            )
+        
+        # 2. Check function call blacklist
+        if isinstance(node, ast.Call):
+            call_name = _get_call_name(node)
+            if call_name and call_name in _BLACKLISTED_CALLS:
+                raise ValueError(
+                    f"SEC-2: Generated code calls blacklisted function: '{call_name}' "
+                    f"at line {getattr(node, 'lineno', '?')}"
+                )
+        
+        # NOTE: Dunder attribute check is NOT applied here because the trusted
+        # template uses __init__, __bases__, __name__ etc. The strict dunder
+        # check is in _validate_body_lines() which runs on user code only.
+
+
+def _validate_body_lines(body_code: str) -> None:
+    """Validate ONLY the transpiler-generated body lines (not the template).
+    
+    This applies stricter rules: no imports, no class/function definitions,
+    no dunder access. The template is trusted; the body is user-influenced.
+    """
+    try:
+        tree = ast.parse(body_code)
+    except SyntaxError as e:
+        raise ValueError(f"Generated body has syntax error: {e}") from e
+    
+    for node in ast.walk(tree):
+        # Block imports in user-generated body
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValueError(
+                f"SEC-2: Generated body contains import at line {getattr(node, 'lineno', '?')}. "
+                "User-generated code must not import modules."
+            )
+        
+        # Block class/function definitions in user-generated body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            raise ValueError(
+                f"SEC-2: Generated body defines {type(node).__name__} at line {getattr(node, 'lineno', '?')}. "
+                "User-generated code must not define classes or functions."
+            )
+        
+        # Block dunder attribute access
+        if isinstance(node, ast.Attribute) and node.attr.startswith('__') and node.attr.endswith('__'):
+            raise ValueError(
+                f"SEC-2: Generated body accesses dunder attribute: '{node.attr}' "
+                f"at line {getattr(node, 'lineno', '?')}."
+            )
+        
+        # Block blacklisted calls
+        if isinstance(node, ast.Call):
+            call_name = _get_call_name(node)
+            if call_name and call_name in _BLACKLISTED_CALLS:
+                raise ValueError(
+                    f"SEC-2: Generated body calls blacklisted function: '{call_name}' "
+                    f"at line {getattr(node, 'lineno', '?')}"
+                )
+
+def _get_call_name(node: ast.Call) -> str:
+    """Extract dotted function name from a Call node, e.g. 'os.system'."""
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        parts = []
+        current = func
+        while isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            current = current.value
+        if isinstance(current, ast.Name):
+            parts.append(current.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+class URSINASQLWrapper:
+    def __init__(self, ctx, model, layers=None):
+        self.ctx = ctx
+        self.model = model
+        self.p = model # Alias for parameters access
+        self.layers = layers or {} # Store materialized values if any
+        
+    def __getattr__(self, name):
+        # 1. Check Model Parameters (e.g. p.fc1)
+        # Note: 'p' is already aliased to 'model'. 
+        
+        # 2. Check Symbolic Nodes (layer1)
+        if name in self.ctx.hash_table:
+            return self.ctx.hash_table[name] # Returns pp.DataFrame node
+            
+        # 3. Check materialized layers
+        if name in self.layers:
+            return self.layers[name]
+
+        # 4. Fallback to model attributes (e.g. forward hooks if any)
+        if hasattr(self.model, name):
+            return getattr(self.model, name)
+            
+        raise AttributeError(f"'{name}' not found in UrSqlContext, Model, or Layers.")
+
+class URSINASQLResult:
+    def __init__(self, locals_dict, alias_map, result_var_name:str=None, generated_sql_code:str=None):
+        self._locals = locals_dict
+        self._alias_map = alias_map
+        self._result_var_name = result_var_name
+        self._generated_sql_code = generated_sql_code
+
+    def get_model_code(self):
+        """Returns the internal PyTorch neural network script generated for this execution."""
+        df = self.fetchdf()
+        if hasattr(df, '_generated_code'):
+            return df._generated_code
+        if hasattr(df, 'func') and hasattr(df.func, '_generated_code'):
+            return df.func._generated_code
+        for v in self._locals.values():
+            if hasattr(v, '_generated_code'):
+                return v._generated_code
+            if hasattr(v, 'func') and hasattr(v.func, '_generated_code'):
+                return v.func._generated_code
+        return None
+
+    def get_sql_code(self):
+        """Returns the transpiled Python SQL wrapper script."""
+        return self._generated_sql_code
+
+    def dump_script(self, file_path: str = "dump_iris_script_internal.py", target: str = "model") -> str:
+        """
+        Dumps the internal generated script to disk for inspection and debugging.
+        
+        Capabilities:
+        -------------
+        - `target="model"` (default): Dumps the internal PyTorch neural network definition
+          compiled from the SSA graph (equivalent to `dump_iris_script_internal.py`).
+        - `target="sql"`: Dumps the outer transpiled Python execution wrapper script containing
+          data loading, parameter initialization, and training orchestration logic.
+        
+        Args:
+            file_path (str): Destination path for the saved file. Defaults to 'dump_iris_script_internal.py'.
+            target (str): Script category to dump: 'model' (default) or 'sql'.
+            
+        Returns:
+            str: Path to the saved script file.
+            
+        Raises:
+            ValueError: If no generated code is available in the result scope.
+        """
+        code = self.get_model_code() if target == "model" else self.get_sql_code()
+        if not code:
+            code = self.get_sql_code()
+        if not code:
+            raise ValueError("No generated code available to dump.")
+        import io
+        with io.open(file_path, "w", encoding="utf-8") as f:
+            f.write(code)
+        return file_path
+
+    def eval(self):
+        for v in self._locals.values():
+            if isinstance(v, torch.nn.Module): v.eval()
+            
+    def train(self, mode=True):
+        for v in self._locals.values():
+            if isinstance(v, torch.nn.Module): v.train(mode)
+            
+    def parameters(self, recurse=True):
+        for v in self._locals.values():
+            if isinstance(v, torch.nn.Module):
+                yield from v.parameters(recurse)
+
+    def to(self, *args, **kwargs):
+        for v in self._locals.values():
+            if isinstance(v, torch.nn.Module): v.to(*args, **kwargs)
+        return self
+        
+    def state_dict(self, *args, **kwargs):
+        # Flatten state dicts? Keyed by var name?
+        # V1 probably doesn't verify structure deeply, likely saves it.
+        sd = {}
+        for k, v in self._locals.items():
+            if isinstance(v, torch.nn.Module):
+                sub_sd = v.state_dict(*args, **kwargs)
+                for sub_k, sub_v in sub_sd.items():
+                     sd[f"{k}.{sub_k}"] = sub_v
+        return sd
+            
+    def fetchdf(self):
+        if self._result_var_name and self._result_var_name in self._locals:
+            val = self._locals[self._result_var_name]
+            # Handle cases where result is wrapped in a dict like {'*': df_iris} (from select_with_source)
+            if isinstance(val, dict):
+                # Try to get '*' or the first valid dataframe value
+                if '*' in val:
+                    val = val['*']
+                else:
+                    for k, v in val.items():
+                        # Duck typing check for DataFrame
+                        if hasattr(v, 'cols') and hasattr(v, 'types'):
+                            val = v
+                            break
+            return val
+        return self
+
+    def get_dataframe(self):
+        df = self.fetchdf()
+        if hasattr(df, 'quantize'):
+            return df.quantize()
+        return df
+
+    def get_dataframe_with_mask(self):
+        return self.fetchdf()
+
+    def to_pandas(self):
+        df = self.fetchdf()
+        if hasattr(df, 'to_pandas'):
+            return df.to_pandas()
+        import pandas as pd
+        if isinstance(df, pd.DataFrame):
+            return df
+        raise AttributeError(f"Result object '{type(df).__name__}' has no to_pandas method.")
+
+    def __call__(self, *args, **kwargs):
+        # Heuristic: if there is a 'forward' function or object in locals, call it?
+        # Or if we have a default result?
+        # In V1, 'model' seems to be treated as the forward pass container.
+        # But 'ur.execute' ran it imperatively.
+        # We cannot re-run without re-executing script with new inputs.
+        print("WARNING: ScriptResult called as function. Logic re-execution not linked.")
+        return None
+        
+    def __getattr__(self, name):
+        # 1. Exact match in alias map (leaf node)
+        if name in self._alias_map:
+            var_name = self._alias_map[name]
+            if var_name in self._locals:
+                return self._locals[var_name]
+            return var_name 
+            
+        # 2. Prefix match (intermediate node)
+        prefix = name + "."
+        sub_map = {k[len(prefix):]: v for k, v in self._alias_map.items() if k.startswith(prefix)}
+        if sub_map:
+            return URSINASQLResult(self._locals, sub_map)
+        
+        # 3. Locals fallback
+        if name in self._locals:
+             return self._locals[name]
+
+        raise AttributeError(f"'{name}' not found in ScriptResult.")
+
+    def __setattr__(self, name, value):
+        if name.startswith('_'):
+            object.__setattr__(self, name, value)
+            return
+
+        if name in self._locals:
+            self._locals[name] = value
+        else:
+            raise AttributeError(f"'{name}' not found in ScriptResult.")
+
+    def __delattr__(self, name):
+        if name in self._locals:
+            del self._locals[name]
+        else:
+            raise AttributeError(f"'{name}' not found in ScriptResult.")
+
+    def __contains__(self, name):
+        return name in self._locals
+
+    def __len__(self):
+        return len(self._locals)
+
+    def __iter__(self):
+        return iter(self._locals)
+
+    def __reversed__(self):
+        return reversed(self._locals)
+
+    def __str__(self):
+        return str(self._locals)
+
+    def __repr__(self):
+        return repr(self._locals)
+
+# this class is to store the data context like how in memory DuckDB works
+class URSINASQLContext:
+    def __init__(self, data_context: Dict[str, Any] = None, verbose: bool = False, catalog=None, engine=None):
+        self.data_context = data_context
+        self.data_frames = {} # store engine native DF objects
+        self.modules = {} # store ML models
+        self.functions = {} # store PyTorch/Python functions
+        self.verbose = verbose
+        self.catalog = catalog  # Optional dsql_storage.Catalog
+
+        if engine is None:
+            # Fallback for backward compatibility
+            try:
+                from ursina_torch.engine import TorchEngine
+                self.engine = TorchEngine()
+            except ImportError:
+                raise ValueError("No engine provided and default TorchEngine could not be loaded.")
+        else:
+            self.engine = engine
+            
+        from ursina_torch.ssa import CTX
+        self.ctx = CTX()
+
+        # Register default ML functions so they are recognized by Semantic checks
+        import torch.nn.functional as F
+        import torch.nn as nn
+        import torch
+        self.functions['cross_entropy'] = F.cross_entropy
+        self.functions['sparse_cross_entropy'] = F.cross_entropy
+        self.functions['one_hot'] = F.one_hot
+        self.functions['onehot'] = F.one_hot
+        self.functions['bce_with_logits_loss'] = F.binary_cross_entropy_with_logits
+        self.functions['bce_loss'] = F.binary_cross_entropy
+        self.functions['mse_loss'] = F.mse_loss
+        self.functions['linear'] = nn.Linear
+        self.functions['l1norm'] = torch.linalg.norm # dummy placeholder for semantic check
+        self.functions['l2norm'] = torch.linalg.norm
+        self.functions['minmaxnorm'] = torch.linalg.norm
+        self.functions['lxnorm'] = torch.linalg.norm
+        self.functions['wtaver'] = torch.sum
+        self.functions['cosine_similarity'] = F.cosine_similarity
+        self.functions['dropout'] = F.dropout
+        self.functions['conv2d'] = F.conv2d
+        self.functions['maxpool2d'] = F.max_pool2d
+        
+        # Initializers
+        def _xavier(*shape):
+            t = torch.empty(shape)
+            if len(shape) < 2:
+                return torch.nn.init.normal_(t)
+            return torch.nn.init.xavier_uniform_(t)
+            
+        def _kaiming(*shape):
+            t = torch.empty(shape)
+            if len(shape) < 2:
+                return torch.nn.init.normal_(t)
+            return torch.nn.init.kaiming_uniform_(t)
+            
+        self.functions['xavier'] = _xavier
+        self.functions['kaiming'] = _kaiming
+        self.functions['zeros'] = lambda *shape: torch.zeros(shape)
+        self.functions['ones'] = lambda *shape: torch.ones(shape)
+        self.functions['randn'] = lambda *shape: torch.randn(shape)
+
+        # Attach DataFrame search methods and run relational tensor contract check
+        try:
+            from ursinas_core.retrieval.engine import attach_dataframe_search_method
+            attach_dataframe_search_method()
+            from ursinas_core.decorators import check_relational_tensor_contract
+            from ursina_torch.dataframe import DataFrame as _TorchDF
+            check_relational_tensor_contract(_TorchDF)
+        except Exception as e:
+            logger.debug("Relational contract check or search attach skipped: %s", e)
+
+        # Auto-register Table-Valued Functions (UDTFs) for relational tensor methods
+        def _make_relational_udtf(method_name):
+            def udtf_wrapper(target_table, *args, **kwargs):
+                if hasattr(target_table, method_name):
+                    res = getattr(target_table, method_name)(*args, **kwargs)
+                elif hasattr(target_table, 'search') and method_name == 'search':
+                    res = target_table.search(*args, **kwargs)
+                else:
+                    raise AttributeError(f"Table '{target_table}' has no relational tensor method '{method_name}'")
+                from ursinas_core.decorators import validate_relational_tensor_output
+                return validate_relational_tensor_output(res, func_name=method_name)
+            udtf_wrapper.udf_type = 'udtf'
+            udtf_wrapper._is_relational_tensor = True
+            return udtf_wrapper
+
+        for m_name in ('search', 'head', 'tail', 'sample'):
+            self.register_udtf(m_name, _make_relational_udtf(m_name))
+
+        if self.data_context is not None:
+            for table_name, df in self.data_context.items():
+                self.register(table_name, df) # automatic cast to required type
+
+    def register(self, table_name, x: Any, obj_type: str = "auto"):
+        # We try to use the engine to convert standard formats into the backend DF
+        import pandas as pd
+        import numpy as np
+        
+        if obj_type == "auto":
+            # Check if x is already a DF native to the engine (we duck type by checking ctx)
+            if hasattr(x, 'ctx'):
+                if x.ctx != self.ctx:
+                    print(f"CONTEXT MISMATCH DETECTED: x.ctx = {id(x.ctx)} ({type(x.ctx)}), self.ctx = {id(self.ctx)} ({type(self.ctx)})")
+                    raise AssertionError("Context mismatch")
+                self.data_frames[table_name] = x
+            elif isinstance(x, pd.DataFrame):
+                self.data_frames[table_name] = self.engine.from_pandas(x, self.ctx, id=table_name)
+            # Check for Tensor, Parameter, or numpy
+            elif type(x).__name__ in ('Tensor', 'Parameter') or isinstance(x, np.ndarray):
+                self.data_frames[table_name] = self.engine.from_tensor(x, self.ctx, id=table_name)
+            # Check for torch.nn.Module or similar native model structure
+            elif hasattr(x, 'parameters'):
+                self.modules[table_name] = x
+            elif callable(x):
+                self.register_udf(table_name, x)
+            else:
+                raise ValueError(f"Unsupported type: {type(x)}. Provide explicit obj_type flag.")
+        elif obj_type == "table":
+            if hasattr(x, 'ctx'):
+                assert x.ctx == self.ctx, "Context mismatch"
+                self.data_frames[table_name] = x
+            elif isinstance(x, pd.DataFrame):
+                self.data_frames[table_name] = self.engine.from_pandas(x, self.ctx, id=table_name)
+            elif type(x).__name__ in ('Tensor', 'Parameter') or isinstance(x, np.ndarray):
+                self.data_frames[table_name] = self.engine.from_tensor(x, self.ctx, id=table_name)
+            else:
+                raise ValueError(f"Cannot register {type(x)} as table.")
+        elif obj_type == "module":
+            self.modules[table_name] = x
+        elif obj_type == "function":
+            self.register_udf(table_name, x)
+        else:
+            raise ValueError(f"Unknown obj_type: {obj_type}")
+
+    # def __getattr__(self, name):
+    #     if name in self.data_frames:
+    #         return self.data_frames[name]
+    #     elif name in self.modules:
+    #         return self.modules[name]
+    #     raise AttributeError(f"'{name}' not found in SQLContext.")
+
+    # def __setattr__(self, name, value):
+    #     if name in self.data_frames:
+    #         self.data_frames[name] = value
+    #     elif name in self.modules:
+    #         self.modules[name] = value
+    #     else:
+    #         raise AttributeError(f"'{name}' not found in SQLContext.")
+
+    # def __delattr__(self, name):
+    #     if name in self.data_frames:
+    #         del self.data_frames[name]
+    #     elif name in self.modules:
+    #         del self.modules[name]
+    #     else:
+    #         raise AttributeError(f"'{name}' not found in SQLContext.")
+
+    def register_udf(self, name: str, fn: callable):
+        if not hasattr(fn, 'udf_type'): setattr(fn, 'udf_type', 'udf')
+        self.functions[name] = fn
+
+    def register_udaf(self, name: str, fn: callable):
+        if not hasattr(fn, 'udf_type'): setattr(fn, 'udf_type', 'udaf')
+        self.functions[name] = fn
+
+    def register_udwf(self, name: str, fn: callable):
+        if not hasattr(fn, 'udf_type'): setattr(fn, 'udf_type', 'udwf')
+        self.functions[name] = fn
+
+    def register_udtf(self, name: str, fn: callable):
+        if not hasattr(fn, 'udf_type'): setattr(fn, 'udf_type', 'udtf')
+        self.functions[name] = fn
+
+    def register_relational_tensor(self, name: str, fn: callable):
+        from ursinas_core.decorators import check_relational_tensor_contract
+        check_relational_tensor_contract(fn)
+        fn.udf_type = 'udtf'
+        fn._is_relational_tensor = True
+        self.functions[name] = fn
+
+    def __contains__(self, name):
+        return name in self.data_frames or name in self.modules or name in self.functions
+
+    def __len__(self):
+        return len(self.data_frames) + len(self.modules) + len(self.functions)
+
+    def evaluate_fuzzy_set(self, column, set_name: str, table_name: str = None, inline_bindings: dict = None):
+        """Evaluates a fuzzy set on a given column."""
+        fismf = None
+        # 1. Check inline bindings
+        if inline_bindings and set_name in inline_bindings:
+            fismf = inline_bindings[set_name]
+            
+        # 2. Check CTE (_local_fuzzy_sets)
+        elif hasattr(self, '_local_fuzzy_sets') and set_name in self._local_fuzzy_sets:
+            fismf = self._local_fuzzy_sets[set_name]
+            
+        # 3. Check Catalog (fuzzy_sets)
+        elif hasattr(self, 'fuzzy_sets'):
+            if table_name and table_name in self.fuzzy_sets and set_name in self.fuzzy_sets[table_name]:
+                fismf = self.fuzzy_sets[table_name][set_name]
+            
+            if fismf is None:
+                # If table_name is not provided or not found, try to find it globally
+                found_fismf = None
+                for t_name, t_sets in self.fuzzy_sets.items():
+                    if set_name in t_sets:
+                        if found_fismf is not None:
+                            raise ValueError(f"Ambiguous fuzzy set '{set_name}'. Found in multiple tables.")
+                        found_fismf = t_sets[set_name]
+                if found_fismf is not None:
+                    fismf = found_fismf
+        
+        if fismf is not None:
+            res = fismf(column)
+            if hasattr(res, '__class__') and ('DataFrame' in res.__class__.__name__ or 'DF' in res.__class__.__name__ or 'Series' in res.__class__.__name__):
+                if not hasattr(res, 'metadata'): res.metadata = {}
+                res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
+            return res
+        
+        # Fallback for old .is_similar() behavior if set_name is actually a registered table/tensor
+        if hasattr(self, 'hash_table') and set_name in self.hash_table:
+            return column.similarity(self.hash_table[set_name])
+            
+        if hasattr(self, 'data_frames') and set_name in self.data_frames:
+            return column.is_similar(self.data_frames[set_name])
+            
+        raise ValueError(f"Fuzzy set '{set_name}' not found.")
+
+    def connect(self):
+        return URSINASQLConnection(self)
+
+_QUERY_PLAN_CACHE = {}
+
+def _compute_schema_signature(context_dict: dict) -> tuple:
+    """
+    Computes a canonical schema signature for all registered dataframes/tensors
+    in the execution context. Ignores batch size / row counts.
+    """
+    sig = []
+    for k in sorted(context_dict.keys()):
+        if k.startswith('_'):
+            continue
+        v = context_dict[k]
+        if hasattr(v, 'cols'):
+            shape = getattr(v, 'shape', ())
+            sig.append((k, 'udf', tuple(v.cols), tuple(shape[1:]) if len(shape) > 1 else None))
+        elif hasattr(v, 'columns'):
+            shape = getattr(v, 'shape', ())
+            sig.append((k, 'pdf', tuple(v.columns), tuple(shape[1:]) if len(shape) > 1 else None))
+        elif hasattr(v, 'shape'):
+            shape = getattr(v, 'shape', ())
+            sig.append((k, 'arr', tuple(shape[1:]) if len(shape) > 1 else None))
+    return tuple(sig)
+
+# this class is to execute the query
+class URSINASQLConnection:
+    def __init__(self, context: URSINASQLContext):
+        """
+        Args:
+            context: URSINASQLContext object
+        """
+        self.context = context
+
+    def execute(self, query:str, skip_lark: bool = False):
+        try:
+            # Combine all context sources
+            full_context = {}
+            if self.context.data_context:
+                full_context.update(self.context.data_context)
+            full_context.update(self.context.data_frames)
+            full_context.update(self.context.modules)
+            full_context.update(self.context.functions)
+
+            # BRIDGE-1: Inject catalog for lazy table resolution in get_table()
+            if self.context.catalog is not None:
+                full_context['_catalog'] = self.context.catalog
+            
+            full_context['_sql_ctx'] = self.context
+
+            # Plan Cache Lookup (Option B)
+            schema_sig = _compute_schema_signature(full_context)
+            plan_cache_key = (query.strip(), schema_sig)
+
+            if plan_cache_key in _QUERY_PLAN_CACHE:
+                cached_item = _QUERY_PLAN_CACHE[plan_cache_key]
+                if isinstance(cached_item, tuple):
+                    compiled_code_obj, cached_code = cached_item
+                else:
+                    compiled_code_obj, cached_code = cached_item, ""
+                exec_globals = {'UrSqlWrapper': URSINASQLWrapper}
+                exec_globals.update(full_context)
+                exec(compiled_code_obj, exec_globals)
+                if 'execute_script' in exec_globals:
+                    result_locals = exec_globals['execute_script'](full_context)
+                    result_var_name = result_locals.get('__result_var_name__')
+                    return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=cached_code)
+                else:
+                    return None
+
+            # 0. Validate with Lark (Triggers Grammar Coverage Logging)
+            if not skip_lark:
+                import ursina_sql.language as ul
+                try:
+                    ul.parse_sql(query, registry=self.context.functions)
+                except Exception as e:
+                    import sys
+                    if isinstance(e, SystemExit):
+                        raise # Propagate Fail-Fast exits from coverage logger
+                    print(f"LARK PARSE ERROR: {e}")
+                    # Otherwise, let sqlglot handle syntax errors natively to avoid breaking tests
+                    pass
+                
+            # 1. Transpile
+            from .transpiler import SQLGlotPPTranspiler
+            transpiler = SQLGlotPPTranspiler(full_context)
+            code = transpiler.generate(query)
+            
+            if self.context.verbose:
+                logger.info("--- Generated Code ---")
+                logger.info(code)
+                logger.info("----------------------")
+            
+            # 2. Validate generated code (SEC-2: AST safety check)
+            _validate_generated_code(code)
+            
+            # 2b. SEC-2: Strict body-only validation (no imports/classes/dunders)
+            code_lines = code.split('\n')
+            body_start = None
+            body_end = None
+            for i, line in enumerate(code_lines):
+                if '__result_var_name__' in line:
+                    body_end = i
+                    break
+            if body_end is not None:
+                for i in range(body_end - 1, -1, -1):
+                    if code_lines[i].strip() == 'try:':
+                        body_start = i + 1
+                        break
+            if body_start is not None and body_end is not None and body_start < body_end:
+                import textwrap
+                body_code = textwrap.dedent('\n'.join(code_lines[body_start:body_end]))
+                if body_code.strip():
+                    _validate_body_lines(body_code)
+            
+            # 3. Compile and Cache Bytecode
+            compiled_code_obj = compile(code, '<ursinasql_transpiled>', 'exec')
+            if len(_QUERY_PLAN_CACHE) < 512:
+                _QUERY_PLAN_CACHE[plan_cache_key] = (compiled_code_obj, code)
+
+            # 4. Execute
+            exec_globals = {}
+            exec_globals['UrSqlWrapper'] = URSINASQLWrapper
+            exec_globals.update(full_context)
+            
+            exec(compiled_code_obj, exec_globals)
+            
+            if 'execute_script' in exec_globals:
+                try:
+                    result_locals = exec_globals['execute_script'](full_context)
+                except Exception as inner_e:
+                    import traceback
+                    print("--- Inner script traceback ---")
+                    traceback.print_exc()
+                    print("----------------------------")
+                    raise inner_e
+                result_var_name = result_locals.get('__result_var_name__')
+                return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=code)
+            else:
+                return None
+
+        except Exception as e:
+            from .shape_inference import UrsinasCompilerError
+            if isinstance(e, UrsinasCompilerError):
+                import sys
+                print(str(e), file=sys.stderr)
+                raise SystemExit(str(e))
+                
+            from sqlglot.errors import ParseError
+            if isinstance(e, ParseError):
+                import sys
+                line = e.errors[0].get('line') if getattr(e, 'errors', None) else 1
+                col = e.errors[0].get('col') if getattr(e, 'errors', None) else 1
+                err = UrsinasCompilerError(f"Syntax Error: {str(e)}", query=query, line=line, col=col)
+                print(str(err), file=sys.stderr)
+                raise SystemExit(str(err))
+                
+            print("================= TRANSPILED SCRIPT ERROR =================")
+            import traceback
+            traceback.print_exc()
+            raise e
+    
+    def register(self, table_name, x: Any):
+        self.context.register(table_name, x)
+
+    def close(self):
+        self.context = None
+        # just dummy

@@ -1,0 +1,6 @@
+{
+    "regen_implies": "SELECT * FROM src WHERE a IMPLIES b",
+    "regen_equiv": "SELECT * FROM src WHERE a EQUIVALENT WITH b",
+    "regen_xor": "SELECT * FROM src WHERE a XOR b",
+    "regen_prec": "SELECT * FROM src WHERE a AND b XOR c OR d IMPLIES e EQUIVALENT WITH f"
+}

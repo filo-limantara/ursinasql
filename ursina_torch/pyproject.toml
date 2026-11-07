@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ursina-torch"
+version = "0.1.0"
+description = "UrsinaSQL Compute Engine: SSA Tensor IR, DDI Auto-Scaling & TorchInductor AOT"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{name = "Filo Limantara"}]
+dependencies = [
+    "ursinas-core>=0.1.0",
+    "torch>=2.0.0",
+    "numpy>=1.24.0"
+]
+
+[project.entry-points."ursinas_core.tensor_backends"]
+torch = "ursina_torch.engine:TorchEngine"
+pytorch = "ursina_torch.engine:TorchEngine"
+ursina_torch = "ursina_torch.engine:TorchEngine"
+
+[tool.setuptools]
+package-dir = {"ursina_torch" = "."}
+
+[tool.setuptools.package-data]
+ursina_torch = ["*.py", "dataframe/*.py", "ssa/*.py"]

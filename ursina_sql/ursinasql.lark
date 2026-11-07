@@ -1,0 +1,737 @@
+start: (expr | stmts)
+
+expr : core_expr | configured_expr
+
+stmts : stmt (";" stmt)*
+
+stmt : var_decl_stmt | var_assignment_stmt
+
+configured_expr : expr_config_clause core_expr
+
+expr_config_clause : kword_config "{" expr_configs "}"
+
+expr_configs : expr_config_assignment ("," expr_config_assignment)*
+
+expr_config_assignment : var_name "=" generic_expr
+
+core_expr : select_expr_seq | with_expr_seq | generic_expr | expr_brac
+
+expr_brac.10 : "(" expr ")"
+
+var_decl_stmt : kword_let var_name kword_as var_types kword_variable var_assignment_clause
+var_name : CNAME
+
+var_assignment_stmt : kword_let var_name var_assignment_clause
+var_assignment_clause : var_assignment_expr | blank
+
+var_assignment_expr : kword_as expr
+var_types : kword_integer | kword_short | kword_long | kword_int8
+    | kword_float | kword_half | kword_double | kword_float8
+    | kword_fuzzy
+    | kword_string
+    | kword_bool
+    | kword_temporary_table
+
+kword_temporary_table : kword_temporary kword_table
+
+with_expr_seq : kword_with with_clauses select_expr_seq
+
+with_clauses : with_item ("," with_item)*
+with_item : with_clause | parameter_with_clause | fuzzy_sets_with_clause
+fuzzy_sets_with_clause : kword_fuzzy kword_sets "(" fuzzy_set_decl ("," fuzzy_set_decl)* ")"
+fuzzy_set_decl : var_name kword_as generic_expr
+parameter_with_clause : kword_parameters var_name kword_as "(" parameter_decl ("," parameter_decl)* ")"
+parameter_decl : [kword_optimized] (kword_in kword_place)? parameter_type_decl var_name ("=" var_name)?
+parameter_type_decl : tensor_decl | module_decl | linear_decl
+tensor_decl : kword_tensor "(" (generic_expr | kwarg) ("," (generic_expr | kwarg))* ")"
+module_decl : kword_module "(" (generic_expr | kwarg) ("," (generic_expr | kwarg))* ")"
+linear_decl : kword_linear "(" (generic_expr | kwarg) ("," (generic_expr | kwarg))* ")"
+kwarg.50 : var_name "=" generic_expr
+
+with_clause : table_name with_expr
+
+with_expr : kword_as "(" select_expr_seq ")"
+
+select_expr_seq : select_expr (union_type select_expr)*
+union_type : union_unique | union_non_unique
+union_unique : kword_union
+union_non_unique : kword_union kword_all
+
+generic_expr.3 : bitwise_xor_expr
+    | matmul_expr
+    | str_expr
+    | agg_expr
+    | udf_expr
+    | num_expr
+    | logic_expr
+    | case_expr
+    | ternary_expr
+    | column_identifier
+    | list_expr
+    | dict_expr
+    | ganfis_macro
+    | typecast_to_struct_expr
+    | typecast_to_tensor_expr
+
+list_expr : "[" list_elements "]" | "[]"
+list_elements : generic_expr ("," generic_expr)*
+dict_expr : "{" dict_elements "}" | "{}"
+dict_elements : dict_element ("," dict_element)*
+dict_element : generic_expr ":" generic_expr
+
+ganfis_macro : kword_ganfis "(" CNAME ganfis_kwargs ")" kword_rules "(" ganfis_rules ")"
+ganfis_kwargs : ("," function_arg_named)*
+ganfis_rules : ganfis_rule ("," ganfis_rule)*
+ganfis_rule : kword_when generic_expr kword_then generic_expr
+
+matmul_expr : generic_expr ("@" generic_expr)+
+bitwise_xor_expr : generic_expr ("^" generic_expr)+
+
+typecast_to_struct_expr : kword_cast "(" generic_expr kword_as struct_type_decl ")"
+struct_type_decl : kword_struct "(" struct_fields ")"
+struct_fields : struct_field ("," struct_field)*
+struct_field : var_name "[" int_expr "]"
+
+typecast_to_tensor_expr : kword_cast "(" generic_expr kword_as kword_optimized tensor_decl ")"
+
+num_expr.2 : number_literal | arithmatic_expr | int_expr | float_expr | num_expr_brac | column_identifier | agg_expr | window_expr | udf_expr
+
+num_expr_brac.10 : "(" num_expr ")"
+
+int_expr : int_literal | typecast_to_int_expr
+float_expr.10 : float_literal | typecast_to_float_expr
+number_literal.10 : int_literal | float_literal
+int_literal : INT_VALUE
+float_literal : FLOAT_VALUE
+placeholder_name : CNAME
+STAR: "*"
+
+typecast_to_int_expr : long_typecast_to_int_expr | short_typecast_to_int_expr
+long_typecast_to_int_expr : kword_cast "(" generic_expr kword_as cast_int_declaration ")"
+short_typecast_to_int_expr : generic_expr "::" cast_int_declaration
+cast_int_declaration : cast_int_declaration_default_placeholder | cast_int_declaration_custom_placeholder
+cast_int_declaration_default_placeholder : kword_integer | kword_short | kword_long | kword_int8
+cast_int_declaration_custom_placeholder : (kword_integer | kword_short | kword_long | kword_int8) "@" placeholder_name
+
+typecast_to_float_expr : long_typecast_to_float_expr | short_typecast_to_float_expr
+long_typecast_to_float_expr : kword_cast "(" generic_expr kword_as cast_float_declaration ")"
+short_typecast_to_float_expr : generic_expr "::" cast_float_declaration
+cast_float_declaration : cast_float_declaration_default_placeholder | cast_float_declaration_custom_placeholder
+cast_float_declaration_default_placeholder : kword_float | kword_half | kword_double | kword_float8
+cast_float_declaration_custom_placeholder : (kword_float | kword_half | kword_double | kword_float8) "@" placeholder_name
+
+arithmatic_expr.1 : math_expr
+
+case_expr : kword_case case_when_clause case_default_clause kword_end
+case_default_clause : case_default_expr | blank
+case_default_expr : kword_else generic_expr
+case_when_clause : case_when_expr (case_when_expr)*
+case_when_expr : kword_when logic_expr kword_then generic_expr
+
+ternary_expr : ternary_v0 | ternary_v1 | ternary_v2 | ternary_v3   
+ternary_v0 : logic_expr "?" generic_expr ternary_v0_else_clause
+ternary_v0_else_clause : ternary_v0_else_expr | blank
+ternary_v0_else_expr : ":" generic_expr
+ternary_v1 : generic_expr if_expr else_clause
+ternary_v2 : if_expr kword_then generic_expr else_clause
+ternary_v3 : if_expr generic_expr else_clause
+if_expr : kword_if logic_expr
+else_clause : else_expr | blank
+else_expr : kword_else generic_expr
+
+math_expr : math_expr LV2_OPERATOR term | term
+term : term lv1_op factor | factor
+factor : factor LV0_OPERATOR atom | atom
+atom.10 : num_arg | "(" math_expr ")"
+num_arg.5 : int_expr | float_expr | column_identifier | agg_expr | udf_expr | udaf_expr | udwf_expr | window_expr
+lv1_op : STAR | LV1_OPERATOR
+
+str_expr.1 : str_literal
+    | format_str_expr
+    | raw_str_expr
+    | byte_str_expr
+    | typecast_to_str_expr
+
+    | str_concat_expr
+    | column_identifier
+    | udf_expr
+    
+typecast_to_str_expr.1 : long_typecast_to_str_expr | short_typecast_to_str_expr
+long_typecast_to_str_expr.1 : kword_cast "(" generic_expr kword_as cast_string_declaration ")"
+short_typecast_to_str_expr.1 : generic_expr kword_double_colon cast_string_declaration
+cast_string_declaration : cast_string_declaration_default_placeholder | cast_string_declaration_custom_placeholder
+cast_string_declaration_default_placeholder : kword_string
+cast_string_declaration_custom_placeholder : kword_string "@" placeholder_name
+
+str_literal : single_quote_str_literal | triple_quote_str_literal
+single_quote_str_literal : string
+triple_quote_str_literal : TRI_QUOTE_STRING
+
+format_str_expr.20 : "f" str_literal
+raw_str_expr.1 : "r" str_literal
+byte_str_expr.1 : "b" str_literal
+
+str_concat_expr : str_expr1 kword_str_concat_opr str_expr2
+
+logic_expr : bool_logic_expr
+    | fuzzy_logic_expr
+    | logic_expr_brac
+
+typecast_to_bool_expr : long_typecast_to_bool_expr | short_typecast_to_bool_expr
+long_typecast_to_bool_expr : kword_cast "(" generic_expr kword_as cast_bool_declaration ")"
+short_typecast_to_bool_expr : generic_expr "::" cast_bool_declaration
+cast_bool_declaration : cast_bool_declaration_default_placeholder | cast_bool_declaration_custom_placeholder
+cast_bool_declaration_default_placeholder : kword_bool
+cast_bool_declaration_custom_placeholder : kword_bool "@" placeholder_name
+typecast_to_fuzzy_expr : long_typecast_to_fuzzy_expr | short_typecast_to_fuzzy_expr
+long_typecast_to_fuzzy_expr : kword_cast "(" generic_expr kword_as cast_fuzzy_declaration ")"
+short_typecast_to_fuzzy_expr : generic_expr "::" cast_fuzzy_declaration
+cast_fuzzy_declaration : cast_fuzzy_declaration_default_placeholder | cast_fuzzy_declaration_custom_placeholder
+cast_fuzzy_declaration_default_placeholder : kword_fuzzy
+cast_fuzzy_declaration_custom_placeholder : kword_fuzzy "@" placeholder_name
+
+logic_expr_brac : bool_logic_expr_brac | fuzzy_logic_expr_brac
+    
+bool_logic_expr : kword_true
+    | kword_false
+    | bool_cmp_expr
+    | num_cmp_expr
+    | str_cmp_expr
+    | compound_bool_logic
+    | between_expr //(TODO: broken down to multiple types)
+    | in_expr //!!!! (broken down to multiple types!)
+    | datetime_around_expr
+    | str_like_expr
+    | str_with_pattern_expr
+    | typecast_to_bool_expr
+    | bool_logic_expr_brac
+    | bool_column_expr
+
+bool_cmp_expr : eq_expr
+    | neq_expr
+    | gt_expr
+    | geq_expr
+    | le_expr
+    | leq_expr
+    | not_expr
+    
+num_cmp_expr.10: num_eq_expr
+    | num_neq_expr
+    | num_gt_expr
+    | num_geq_expr
+    | num_le_expr
+    | num_leq_expr
+    
+str_cmp_expr.20 : str_eq_expr
+    | str_neq_expr
+    | str_gt_expr
+    | str_geq_expr
+    | str_le_expr
+    | str_leq_expr
+
+fuzzy_logic_expr : llm_str_match_expr
+    | fuzzy_eq_expr
+    | fuzzy_not_expr
+    | typecast_to_fuzzy_expr
+    | compound_fuzzy_logic
+    | fuzzy_logic_expr_brac
+
+fuzzy_logic_expr_brac.10 : "(" fuzzy_logic_expr ")"
+
+llm_str_match_expr : llm_str_cmp_clause llm_ctx_clause llm_ctx_treshold_clause
+llm_str_cmp_clause : llm_str_cmp_expr_simple | llm_str_cmp_expr_compound
+llm_str_cmp_expr_compound.10 : llm_negation_str_cmp_expr | llm_binary_str_cmp_expr
+llm_str_cmp_expr_simple : str_expr1 kword_is kword_similar kword_to str_expr2 llm_str_match_weight_clause
+llm_negation_str_cmp_expr.10 : kword_not llm_str_cmp_clause
+llm_binary_str_cmp_expr.10 : llm_str_cmp_clause1 llm_fuzzy_operator llm_str_cmp_clause2
+llm_fuzzy_operator.10 : (kword_and | kword_or | kword_implies | kword_equivalent_with | kword_xor | kword_is_not) (kword_double_colon placeholder_name)?
+llm_str_match_weight_clause : llm_str_match_weight_expr | blank
+llm_ctx_clause : llm_ctx_expr | blank
+llm_str_match_weight_expr : kword_weight llm_weight
+llm_weight.1 : num_expr
+llm_ctx_expr : kword_using llm_ctx_language_clause llm_ctx_context_clause llm_ctx_model_clause
+llm_ctx_language_clause : llm_ctx_language_expr | blank
+llm_ctx_context_clause : llm_ctx_context_expr | blank
+llm_ctx_model_clause : llm_ctx_model_expr | blank
+llm_ctx_language_expr : kword_language str_expr
+llm_ctx_context_expr : kword_context str_expr
+llm_ctx_model_expr : kword_model str_expr
+llm_ctx_treshold_clause : llm_ctx_hard_treshold_clause | llm_ctx_soft_treshold_clause
+llm_ctx_hard_treshold_clause : llm_ctx_hard_treshold_expr | blank
+llm_ctx_soft_treshold_clause : llm_ctx_soft_treshold_expr | blank
+llm_ctx_hard_treshold_expr : kword_with kword_hard kword_treshold function_arg_value
+llm_ctx_soft_treshold_expr : kword_with kword_treshold function_arg_value
+llm_str_cmp_clause1 : llm_str_cmp_clause
+llm_str_cmp_clause2 : llm_str_cmp_clause
+
+
+str_like_expr : function_arg1 kword_like function_arg2
+datetime_around_expr : function_arg1 kword_around crontab_str_expr_quoted
+
+function_arg1 : function_arg_value
+function_arg2 : function_arg_value
+
+crontab_str_expr.1 : crontab_minute " " crontab_hour " " crontab_day_of_month " " crontab_month " " crontab_day_of_week
+crontab_str_expr_quoted : crontab_str_expr_basic
+    | crontab_fstr_expr
+
+crontab_str_expr_basic : crontab_str_expr_triple_single_quote
+    | crontab_str_expr_triple_double_quote
+    | crontab_str_expr_single_quote
+    | crontab_str_expr_double_quote
+    
+crontab_str_expr_single_quote : single_quote_open crontab_str_expr single_quote_close
+crontab_str_expr_triple_single_quote : triple_single_quote_open crontab_str_expr triple_single_quote_close
+crontab_str_expr_double_quote : double_quote_open crontab_str_expr double_quote_close
+crontab_str_expr_triple_double_quote : triple_double_quote_open crontab_str_expr triple_double_quote_close
+
+single_quote_open : SINGLE_QUOTE
+single_quote_close : SINGLE_QUOTE
+triple_single_quote_open : TRIPLE_SINGLE_QUOTE
+triple_single_quote_close : TRIPLE_SINGLE_QUOTE
+double_quote_open : DOUBLE_QUOTE
+double_quote_close : DOUBLE_QUOTE
+triple_double_quote_open : TRIPLE_DOUBLE_QUOTE
+triple_double_quote_close : TRIPLE_DOUBLE_QUOTE
+
+crontab_fstr_expr.1 : "f" crontab_str_expr_basic
+
+crontab_minute: crontab_field //0-59
+crontab_hour: crontab_field //0-23
+crontab_day_of_month: crontab_field //1-31
+crontab_month: crontab_field  //1-12 | JAN-DEC
+crontab_day_of_week: crontab_field // 0-6 | SUN-SAT
+crontab_field: crontab_single_value
+        | crontab_range_value
+        | crontab_step_value
+        | crontab_list_value
+        | crontab_wildcard
+crontab_single_value: INT | crontab_fstr_value // A single number or dynamic var
+crontab_range_value: crontab_range_start "-" crontab_range_end // A range of numbers
+crontab_value : crontab_single_value | crontab_range_value | crontab_wildcard
+crontab_step_value: crontab_value "/" crontab_step  // A step within a range or wildcard
+crontab_list_value: crontab_field ("," crontab_field)* // A list of values or ranges
+crontab_wildcard: "*"
+crontab_range_start : INT | crontab_fstr_value
+crontab_range_end : INT | crontab_fstr_value
+crontab_step : INT | crontab_fstr_value
+crontab_fstr_value : "{" CNAME "}"
+
+str_with_pattern_expr : function_arg1 kword_with kword_pattern function_arg2 regex_case_sensitivity_clause
+regex_case_sensitivity_clause : regex_case_sensitivity_expr | blank
+regex_case_sensitivity_expr : kword_case sensitivity_type
+sensitivity_type : kword_sensitive | kword_insensitive
+
+in_expr : in_num_expr | in_str_expr
+
+in_num_expr.2 : num_expr kword_in "(" in_num_expr_argvs ")"
+in_num_expr_argvs : num_expr ("," num_expr)*
+in_str_expr.1 : str_expr kword_in "(" in_str_expr_argvs ")"
+in_str_expr_argvs : str_expr ("," str_expr)*
+
+bool_logic_expr_brac : "(" bool_logic_expr ")"
+
+bool_column_expr : column_identifier | agg_expr | value | expr
+
+between_expr : num_expr_arg kword_between num_expr_from kword_and num_expr_to
+num_expr_arg : num_expr
+num_expr_from : num_expr
+num_expr_to : num_expr
+
+compound_bool_logic : negation_bool_logic | binary_bool_logic
+binary_bool_logic : bool_logic_expr1 bool_operator bool_logic_expr2
+negation_bool_logic : kword_not bool_logic_expr1
+bool_operator : kword_and
+    | kword_or
+    | kword_implies
+    | kword_equivalent_with
+    | kword_xor
+
+str_eq_expr.20 : str_expr1 kword_opr_eq str_expr2
+str_neq_expr.20 : str_expr1 kword_neq str_expr2
+str_gt_expr.20 : str_expr1 kword_opr_gt str_expr2
+str_geq_expr.20 : str_expr1 kword_opr_geq str_expr2
+str_le_expr.20 : str_expr1 kword_opr_le str_expr2
+str_leq_expr.20 : str_expr1 kword_opr_leq str_expr2
+str_expr1 : str_expr
+str_expr2 : str_expr
+
+num_eq_expr : num_expr1 kword_opr_eq num_expr2
+num_neq_expr : num_expr1 kword_neq num_expr2
+num_gt_expr : num_expr1 kword_opr_gt num_expr2
+num_geq_expr : num_expr1 kword_opr_geq num_expr2
+num_le_expr : num_expr1 kword_opr_le num_expr2
+num_leq_expr : num_expr1 kword_opr_leq num_expr2
+num_expr1 : num_expr
+num_expr2 : num_expr
+
+eq_expr : bool_logic_expr1 kword_opr_eq bool_logic_expr2
+neq_expr : bool_logic_expr1 kword_neq bool_logic_expr2
+gt_expr : bool_logic_expr1 kword_opr_gt bool_logic_expr2
+geq_expr : bool_logic_expr1 kword_opr_geq bool_logic_expr2
+le_expr : bool_logic_expr1 kword_opr_le bool_logic_expr2
+leq_expr : bool_logic_expr1 kword_opr_leq bool_logic_expr2
+not_expr.10 : kword_opr_not bool_logic_expr1
+
+bool_logic_expr1 : bool_logic_expr
+bool_logic_expr2 : bool_logic_expr
+
+fuzzy_eq_expr : fuzzy_logic_expr1 kword_is fuzzy_logic_expr2
+fuzzy_not_expr.10 : fuzzy_logic_expr1 kword_is kword_not fuzzy_logic_expr2
+
+compound_fuzzy_logic : negation_fuzzy_logic | binary_fuzzy_logic
+binary_fuzzy_logic : fuzzy_logic_expr1 fuzzy_operator fuzzy_logic_expr2
+negation_fuzzy_logic : kword_not fuzzy_logic_expr1
+fuzzy_operator : (kword_and | kword_or | kword_implies | kword_equivalent_with | kword_xor | kword_is_not) (kword_double_colon placeholder_name)?
+    
+kword_is_not : kword_is kword_not
+    
+fuzzy_logic_expr1 : fuzzy_logic_expr | bool_logic_expr
+fuzzy_logic_expr2 : fuzzy_logic_expr | bool_logic_expr
+
+udf_function : CNAME ("." CNAME)*
+udf_expr.40 : udf_function "(" ")"
+         | udf_function "(" function_args ")"
+
+udtf_function : CNAME ("." CNAME)*
+udtf_expr : udtf_function "(" ")"
+           | udtf_function "(" function_args ")"
+
+udaf_function : CNAME ("." CNAME)*
+udaf_expr.30 : udaf_function "(" ")"
+         | udaf_function "(" function_args ")"
+
+udwf_function : CNAME ("." CNAME)*
+udwf_expr.40 : udwf_expr_simple
+    | udwf_expr_with_order
+    | udwf_expr_with_partition
+    | udwf_expr_with_partition_order
+
+udwf_expr_simple               : udwf_function "(" window_arg ")" kword_over "(" ")"
+udwf_expr_with_order           : udwf_function "(" window_arg ")" kword_over "(" window_order_by_clause ")"
+udwf_expr_with_partition       : udwf_function "(" window_arg ")" kword_over "(" window_partition_by_clause ")"
+udwf_expr_with_partition_order : udwf_function "(" window_arg ")" kword_over "(" window_partition_by_clause window_order_by_clause window_range_clause ")"
+
+function_args : function_arg_seq_named | function_arg_positional | function_arg_positional_named
+function_arg_positional_named.10 : function_arg_positional "," function_arg_named
+function_arg_seq_named.10 : function_arg_named ("," function_arg_named)*
+function_arg_positional : function_arg_value ("," function_arg_value)*
+function_arg_named.50 : var_name "=" function_arg_value
+function_arg_value.1 : column_identifier | value | generic_expr | agg_expr
+
+select_expr: select_with_source | select_no_source
+select_no_source : kword_select top_bottom_clause columns where_clause
+select_with_source: select_clause where_clause group_by_clause having_clause qualify_clause order_by_clause limit_clause batch_clause
+select_expr_brac.10 : "(" select_expr ")"
+
+where_clause : where_expr | blank
+group_by_clause : group_by_expr | blank
+order_by_clause : order_by_expr | blank
+where_expr : kword_where logic_expr
+select_clause: kword_select top_bottom_clause columns kword_from table_sources
+batch_clause : batch_expr | blank
+batch_expr : kword_batch kword_size int_literal
+
+top_bottom_clause : top_expr | bottom_expr | blank
+    
+top_expr : kword_top INT_VALUE
+bottom_expr : kword_bottom INT_VALUE
+having_clause : having_expr | blank
+qualify_clause : qualify_expr | blank // after window function contrast to 'having' which is after aggregation
+having_expr : kword_having logic_expr
+qualify_expr : kword_qualify logic_expr
+limit_clause : limit_expr | blank
+limit_expr : kword_limit INT_VALUE offset_clause
+offset_clause : offset_expr | blank
+offset_expr : kword_offset INT_VALUE
+
+table_sources : main_table join_clauses
+join_clauses : join_expr | blank
+join_expr : join_type_expr (join_type_expr)*
+join_type_expr : left_join_clause 
+    | right_join_clause 
+    | inner_join_clause 
+    | full_join_clause
+    | cross_join_clause
+    | simple_join_clause
+    | dot_join_clause
+    
+left_join_clause : kword_left_join table_source kword_on join_condition
+right_join_clause.10 : kword_right_join table_source kword_on join_condition
+inner_join_clause : kword_inner_join table_source kword_on join_condition
+full_join_clause : kword_full_join table_source kword_on join_condition
+cross_join_clause : kword_cross_join table_source
+simple_join_clause : kword_join table_source kword_on join_condition
+dot_join_clause : kword_dot kword_join table_source kword_on "(" list_elements ")" kword_match "(" list_elements ")" kword_using "(" generic_expr ")" kword_as var_name
+    
+join_condition : "(" logic_expr ")" | logic_expr
+    
+main_table : table_source
+table_source : [kword_optimized] table_expr table_alias
+table_expr : select_expr_brac | table_identifier | udtf_expr | typecast_to_struct_expr
+table_identifier : table_name ("." table_name)*
+table_alias : ESCAPED_STRING | CNAME | blank
+table_name : TABLE_NAME | ESCAPED_STRING | CNAME
+
+columns: column next_columns
+next_columns: chain_next_column | blank
+chain_next_column : "," column next_columns
+
+column: unoptimized_column | optimized_column | optimized_inplace_column
+unoptimized_column : column_expr alias_clause
+optimized_column : kword_optimized column_expr alias_clause
+optimized_inplace_column : kword_optimized kword_in kword_place column_expr alias_clause
+column_expr: expr
+    | select_all
+    | column_identifier 
+    | agg_expr 
+    | window_expr
+    | udaf_expr
+    | udwf_expr
+    | udf_expr
+    | value
+
+select_all.20 : STAR [except_expr]
+star_expr : STAR [except_expr]
+except_expr : kword_type_except "(" column_names ")"
+kword_type_except : kword_except | kword_exclude
+array_access_expr : (column_names | column_name) "[" number_literal "]"
+column_identifier : column_names | column_name | star_clause | array_access_expr
+column_names : column_name ("." column_name)*
+star_clause : column_identifier "." star_expr
+column_name : ESCAPED_STRING | CNAME
+
+agg_expr.50 : agg_function "(" agg_arg ")"
+agg_arg : column_identifier | value | generic_expr | window_expr | select_all | blank
+agg_function : kword_sum | kword_avg | kword_var | kword_std | kword_covar | kword_count | kword_max | kword_min | kword_percentile | kword_quantile
+    
+window_expr.60 : window_expr_simple
+    | window_expr_with_order
+    | window_expr_with_partition
+    | window_expr_with_partition_order
+window_expr_with_partition_order : window_function "(" window_arg ")" kword_over "(" window_partition_by_clause window_order_by_clause window_range_clause")"
+
+window_expr_simple : window_function "(" window_arg ")" kword_over "("")"
+window_expr_with_order : window_function "(" window_arg ")" kword_over "(" window_order_by_clause ")"
+window_expr_with_partition : window_function "(" window_arg ")" kword_over "(" window_partition_by_clause ")"
+    
+window_arg : column_identifier | value | generic_expr | select_all | blank
+window_function : agg_function
+window_partition_by_clause : window_partition_by_expr | blank
+window_partition_by_expr : kword_partition kword_by column_identifier
+window_order_by_clause : window_order_by_expr | blank
+window_order_by_expr : kword_order kword_by window_arg order_direction
+window_range_clause : window_range_expr | blank
+window_range_expr : window_range_curr_preceding 
+    | window_range_curr_following
+    | window_range_preceding_following
+
+window_range_curr_following : kword_rows kword_between kwords_current kword_and window_following_expr
+window_range_curr_preceding : kword_rows kword_between window_preceding_expr kword_and kwords_current
+window_range_preceding_following : kword_rows kword_between window_preceding_expr kword_and window_following_expr
+window_preceding_expr : window_unbounded_preceding_expr
+    | window_bounded_preceding_expr
+window_following_expr : window_unbounded_following_expr
+    | window_bounded_following_expr
+window_unbounded_preceding_expr : kwords_unbounded kwords_preceding
+window_unbounded_following_expr : kwords_unbounded kwords_following
+window_bounded_preceding_expr : int_expr kwords_preceding
+window_bounded_following_expr : int_expr kwords_following
+
+kword_rows : "ROWS" | "rows" | "Rows"
+kwords_preceding : "PRECEDING" | "preceding" | "Preceding"
+kword_current : "CURRENT" | "current" | "Current"
+kword_row : "ROW" | "row" | "Row"
+kwords_current : kword_current [kword_row]
+kwords_unbounded : "UNBOUNDED" | "unbounded" | "Unbounded"
+kwords_following : "FOLLOWING" | "following" | "Following"
+
+alias_clause: alias_expr | blank
+alias_expr: kword_as column_name
+
+group_by_expr: kword_group kword_by group_columns
+group_columns: column_expr next_group_columns
+next_group_columns: chain_next_group_columns | blank
+chain_next_group_columns : "," column_expr next_group_columns
+
+order_by_expr: kword_order kword_by order_sequence
+order_sequence: order_column ("," order_column)*
+                    
+order_column: column_expr order_direction
+order_direction: kword_order_asc | kword_order_desc | blank
+
+blank :
+
+kword_optimized : "OPTIMIZED" | "optimized" | "Optimized"
+kword_place : "PLACE" | "place" | "Place"
+kword_let : "LET" | "let" | "Let"
+kword_variable : "VARIABLE" | "variable" | "Variable"
+kword_table : "TABLE" | "table" | "Table"
+kword_temporary : "TEMPORARY" | "temporary" | "Temporary"
+kword_integer : /(?i)INT32/ | "INT" | "int" | "Int" | "INTEGER" | "integer" | "Integer"
+kword_int8 : /(?i)INT8/ | "INT8" | "int8"
+kword_short : /(?i)INT16/ | "SHORT" | "short" | "Short"
+kword_long : /(?i)INT64/ | "LONG" | "long" | "Long"
+kword_float : /(?i)FLOAT32/ | "FLOAT" | "float" | "Float"
+kword_half : /(?i)FLOAT16/ | "HALF" | "half" | "Half"
+kword_double : /(?i)FLOAT64/ | "DOUBLE" | "double" | "Double"
+kword_float8 : /(?i)FLOAT8/ | /(?i)FLOAT8E4/ | /(?i)FLOAT8E5/ | "FLOAT8" | "float8"
+kword_cast : "CAST"|"cast"|"Cast"
+kword_string : "STRING"|"string"|"String"
+kword_bool : "BOOL"|"bool"|"Bool"
+kword_fuzzy : /(?i)FUZZYMV/ | /(?i)FUZZYMF/ | "FUZZY" | "fuzzy" | "Fuzzy"
+kword_hard : "HARD"|"hard"|"Hard"
+kword_treshold : "TRESHOLD"|"treshold"|"Treshold"
+kword_similar : "SIMILAR"|"similar"|"Similar"
+kword_to : "TO"|"to"|"To"
+kword_weight : "WEIGHT"|"weight"|"Weight"
+kword_using : "USING"|"using"|"Using"
+kword_language : "LANGUAGE"|"language"|"Language"
+kword_context : "CONTEXT"|"context"|"Context"
+kword_model : "MODEL"|"model"|"Model"
+kword_around : "AROUND" | "around" | "Around"
+kword_pattern : "PATTERN" | "pattern" | "Pattern"
+kword_sensitive : "SENSITIVE" | "sensitive" | "Sensitive"
+kword_insensitive : "INSENSITIVE" | "insensitive" | "Insensitive"
+kword_like : "LIKE" | "like" | "Like"
+kword_str_concat_opr : "+" | "||"
+kword_xor : "XOR" | "xor" | "^" | "Xor"
+kword_union : "UNION" | "union" | "Union"
+kword_all : "ALL" | "all" | "All"
+kword_between : "BETWEEN" | "between" | "Between"
+kword_and : "And" | "and" | "AND"
+kword_or : "OR" | "or" | "Or"
+kword_implies : "IMPLIES" | "implies" | "Implies"
+kword_equivalent : "EQUIVALENT" | "equivalent" | "Equivalent"
+kword_with : "WITH" | "with" | "With"
+kword_equivalent_with : kword_equivalent kword_with   
+kword_not : "NOT" | "not" | "Not"
+kword_in : "IN" | "in" | "In"
+kword_is : "IS" | "is" | "Is"
+kword_except : "EXCEPT" | "except" | "Except"
+kword_exclude : "EXCLUDE" | "exclude" | "Exclude"
+kword_where : "WHERE" | "where" | "Where"
+kword_top : "TOP" | "top" | "Top"
+kword_bottom : "BOTTOM" | "bottom" | "Bottom"
+kword_left : "LEFT" | "left" | "Left"
+kword_right : "RIGHT" | "right" | "Right"
+kword_inner : "INNER" | "inner" | "Inner"
+kword_full : "FULL" | "full" | "Full"
+kword_cross : "CROSS" | "cross" | "Cross"
+kword_join : "JOIN" | "join" | "Join"
+kword_on : "ON" | "on" | "On"
+kword_left_join : kword_left kword_join
+kword_right_join : kword_right kword_join
+kword_inner_join : kword_inner kword_join
+kword_full_join : kword_full kword_join
+kword_cross_join : kword_cross kword_join
+kword_order_asc : "ASC" | "asc" | "Asc"
+kword_order_desc : "DESC" | "desc" | "Desc"
+kword_select : "SELECT" | "select" | "Select"
+kword_from : "FROM" | "from" | "From"
+kword_as : "AS" | "as" | "As"
+kword_order : "ORDER" | "order" | "Order"
+kword_partition : "PARTITION" | "partition" | "Partition"
+kword_over : "OVER" | "over" | "Over" 
+kword_by : "BY" | "by" | "By"
+kword_group : "GROUP" | "group" | "Group"
+kword_false : "FALSE" | "false" | "False"
+kword_true : "TRUE" | "true" | "True"
+kword_case : "CASE" | "case" | "Case"
+kword_end : "END" | "end" | "End"
+kword_when : "WHEN" | "when" | "When"
+kword_then : "THEN" | "then" | "Then"
+kword_if : "IF" | "if" | "If"
+kword_else : "ELSE" | "else" | "Else"
+kword_default : "DEFAULT" | "default" | "Default"
+kword_limit : "LIMIT" | "limit" | "Limit"
+kword_offset : "OFFSET" | "offset" | "Offset"
+kword_having : "HAVING" | "having" | "Having"
+kword_qualify : "QUALIFY" | "qualify" | "Qualify"
+kword_opr_eq : "="
+kword_neq : "!=" | "<>"
+kword_opr_gt : ">"
+kword_opr_geq : ">="
+kword_opr_le : "<"
+kword_opr_leq : "<="
+kword_opr_not : "!"
+kword_double_colon : "::"
+kword_config : "CONFIG" | "config" | "Config"
+kword_batch : "BATCH" | "batch" | "Batch" | "CHUNK" | "chunk" | "Chunk"
+kword_size : "SIZE" | "size" | "Size"
+kword_parameters : "PARAMETERS" | "parameters"
+kword_tensor : "TENSOR" | "tensor" | "Tensor"
+kword_struct : "STRUCT" | "struct"
+kword_ganfis : "GANFIS" | "ganfis"
+kword_rules : "RULES" | "rules"
+kword_sets : "SETS" | "sets"
+kword_module : "MODULE" | "module" | "Module"
+kword_linear : "LINEAR" | "linear" | "Linear"
+kword_dot : "DOT" | "dot" | "Dot"
+kword_match : "MATCH" | "match" | "Match"
+
+kword_sum : "SUM" | "sum" | "Sum"
+kword_avg : "AVG" | "avg" | "Avg"
+kword_var : "VAR" | "var" | "Var"
+kword_std : "STD" | "std" | "Std"
+kword_covar : "COVAR" | "covar" | "Covar"
+kword_count : "COUNT" | "count" | "Count"
+kword_max : "MAX" | "max" | "Max"
+kword_min : "MIN" | "min" | "Min"
+kword_percentile : "PERCENTILE" | "percentile" | "Percentile"
+kword_quantile : "QUANTILE" | "quantile" | "Quantile"
+
+MULTILINE_COMMENT: /\/\*[\s\S]*?\*\//
+%ignore MULTILINE_COMMENT
+%import common.WS
+%ignore WS
+CNAME : /[a-zA-Z_][a-zA-Z0-9_]*/
+
+LV0_OPERATOR : /[*][*]/
+LV1_OPERATOR : /[*]|[\/]|[%]|[@]/
+LV2_OPERATOR : /[+]|[-]/
+
+?value : json_value
+json_value: dict
+        | list
+        | string
+        | SIGNED_NUMBER      -> number
+        | "true"             -> true
+        | "false"            -> false
+        | "null"             -> null
+
+list : "[" [value ("," value)*] "]"
+
+dict : "{" [pair ("," pair)*] "}"
+pair : string ":" value
+
+string : ESCAPED_STRING | /'[^']*'/
+
+//CNAME : /[a-zA-Z_][a-zA-Z0-9_]*/
+DOT : "."
+
+// STRING: matches any quoted string value, e.g., "abc", 'xyz'
+// STRING: /"[^"]*"|'[^']*'/
+TRI_QUOTE_STRING : /["]["]["][^"]*["]["]["]|['][']['][^']*[']['][']/
+TABLE_NAME : /`[^`]*`|\[[^]]*\]/
+
+SINGLE_QUOTE : "'"
+DOUBLE_QUOTE : "\""
+TRIPLE_SINGLE_QUOTE : "'''"
+TRIPLE_DOUBLE_QUOTE : "\"\"\""
+
+// NEWLINE: matches line breaks
+NEWLINE: /[\n]+/
+
+INT_VALUE : /[-+]?[0-9]+/ 
+FLOAT_VALUE : /[-+]?[0-9]*[.][0-9]+/
+
+// Whitespace: ignore spaces and tabs
+%import common.ESCAPED_STRING
+%import common.INT
+%import common.SIGNED_NUMBER
+%ignore /[ \t]+/
+%ignore NEWLINE
+
+// Ignore comments that start with --
+%ignore /--[^\n]*/

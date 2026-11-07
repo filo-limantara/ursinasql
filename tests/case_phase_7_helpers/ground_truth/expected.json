@@ -1,0 +1,7 @@
+{
+    "regen_sim": "SELECT SIMILARITY(a, b, i * j) FROM t",
+    "regen_cos": "SELECT COSINE_SIMILARITY(vec1, vec2) AS score FROM t",
+    "val_valid": true,
+    "val_invalid": true,
+    "error_msg": "Shape mismatch in DOT JOIN: w1(4, 16) vs w2(32, 8). Contraction dim 16 != 32"
+}

@@ -1,0 +1,5 @@
+Subject: {{ subject }}
+
+Hi {{ name }},
+
+This message was loaded from a file!

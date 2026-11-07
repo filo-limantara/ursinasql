@@ -1,0 +1,2666 @@
+from __future__ import annotations
+# HMAC-SHA256: ed6ef05fdf7ed6a6fc21cb822d8ee27c062fdc993852e36008f537ac396f7daf
+from solidthon.runtime import TransactionManager
+from solidthon.system import system
+open = system.vfs.open_proxy
+import os
+mem_limit = float(os.environ.get('URSINA_TEST_MEM', '50.0'))
+system.watchdog.start(60.0, mem_limit)
+system.enter_sandbox()
+try:
+
+    class SolidthonLoopLimitExceeded(Exception):
+        pass
+    from typing import TYPE_CHECKING
+    import importlib
+    __version__ = '0.7.0-beta'
+    if TYPE_CHECKING:
+        import torch
+        import torch.nn as nn
+        import pandas as pd
+        import numpy as np
+        import xxhash
+        import ursina_torch.ssa as ps
+    else:
+
+        class LazyProxy:
+
+            def __init__(self, name):
+                self._name = name
+                self._mod = None
+
+            def _load(self):
+                if not self._mod:
+                    self._mod = importlib.import_module(self._name)
+                return self._mod
+
+            def __getattr__(self, item):
+                return getattr(self._load(), item)
+        torch = LazyProxy('torch')
+        nn = LazyProxy('torch.nn')
+        pd = LazyProxy('pandas')
+        np = LazyProxy('numpy')
+        xxhash = LazyProxy('xxhash')
+        ps = LazyProxy('ursina_torch.ssa')
+    from typing import Union, List, Optional, Any
+    from dataclasses import dataclass, field
+    from ..conversion import *
+    from ..conversion import LazyInitializer, OptimizedWrapper
+    from ..training import *
+    from ..window import *
+
+    class Index(list):
+        """Simple wrapper for column names."""
+
+        def __init__(self, data):
+            super().__init__(data)
+
+    class Window:
+        """
+        Represents a Window specification for window functions.
+        Created via `partition_by`.
+        """
+
+        def __init__(self, df: 'DataFrame', partition_by: List['DataFrame']):
+            self.df = df
+            self.partition_keys = partition_by
+            self.order_keys = []
+            self.ascending = True
+
+        def order_by(self, by: Union[str, List[str]], ascending: bool=True) -> 'Window':
+            if isinstance(by, str):
+                by = [by]
+            keys = []
+            for k in by:
+                if isinstance(k, str):
+                    keys.append(self.df[k])
+                else:
+                    keys.append(k)
+            self.order_keys = keys
+            self.ascending = ascending
+            return self
+
+        def rank(self) -> 'DataFrame':
+            """
+            Computes rank().
+            """
+            return self._apply_window_func('rank')
+
+        def dense_rank(self) -> 'DataFrame':
+            return self._apply_window_func('dense_rank')
+
+        def row_number(self) -> 'DataFrame':
+            return self._apply_window_func('row_number')
+
+        def sum(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            """Running/Window Sum."""
+            return self._apply_window_func('sum', col)
+
+        def mean(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            """Window Mean."""
+            return self._apply_window_func('mean', col)
+
+        def var(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            """Window Variance."""
+            return self._apply_window_func('var', col)
+
+        def std(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            """Window Standard Deviation."""
+            return self._apply_window_func('std', col)
+
+        def _apply_window_func(self, func_name: str, target_col: Union[str, 'DataFrame']=None) -> 'DataFrame':
+            inputs = [p.id for p in self.partition_keys]
+            params = {'num_partition_keys': len(self.partition_keys), 'func': func_name, 'ascending': self.ascending, 'num_order_keys': len(self.order_keys)}
+            for o in self.order_keys:
+                inputs.append(o.id)
+            if target_col is not None:
+                if isinstance(target_col, str):
+                    inputs.append(self.df[target_col].id)
+                else:
+                    inputs.append(target_col.id)
+                params['has_target'] = True
+            else:
+                params['has_target'] = False
+            _new_id = self.df.ctx.get_next_id()
+            node = ps.IRNode(target_id=_new_id, op_type='window_function', func_name=func_name, inputs=inputs, params=params)
+            self.df.ctx.register_node(node)
+            return DataFrame(ctx=self.df.ctx, cols=[func_name], types=[torch.float32], db_name=f'{func_name}_result', prev_ops=node, id=_new_id)
+
+    class GroupBy:
+
+        def __init__(self, df: 'DataFrame', keys: List['DataFrame']):
+            self.df = df
+            self.keys = keys
+
+        def transform(self, func: str='mean') -> 'DataFrame':
+            """
+            Apply a function to each group and broadcast the result back to the original index.
+            Analogue to pandas transform(), often used for normalization.
+            """
+            if isinstance(func, dict):
+                results = []
+                for col, f_spec in func.items():
+                    if col not in self.df.columns:
+                        raise ValueError(f"Column '{col}' not found in DataFrame columns: {self.df.columns}")
+                    sub_df = self.df[[col]]
+                    sub_grp = GroupBy(sub_df, self.keys)
+                    res = sub_grp.transform(f_spec)
+                    results.append(res)
+                return concat(results, axis=1)
+            _new_id = self.df.ctx.get_next_id()
+            self.df.mk_node(_new_id)
+            for k in self.keys:
+                k.mk_node(_new_id)
+            inputs = [self.df.id] + [k.id for k in self.keys]
+            return self.df.__class__(ctx=self.df.ctx, cols=self.df.cols, types=self.df.types, db_name=self.df.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='groupby_transform', func_name='transform', inputs=inputs, params={'func': func}), id=_new_id)
+
+        def mean(self) -> 'DataFrame':
+            return self.transform('mean')
+
+        def sum(self) -> 'DataFrame':
+            return self.transform('sum')
+
+        def min(self) -> 'DataFrame':
+            return self.transform('min')
+
+        def max(self) -> 'DataFrame':
+            return self.transform('max')
+
+        def std(self) -> 'DataFrame':
+            return self.transform('std')
+
+        def count(self) -> 'DataFrame':
+            return self.transform('count')
+
+        def agg(self, func) -> 'DataFrame':
+            """Alias for transform for GNN compatibility."""
+            return self.transform(func)
+
+    def combine_dfs(*dfs):
+        processed = []
+        for d in dfs:
+            if hasattr(d, 'dim') and d.dim() == 1:
+                processed.append(d.unsqueeze(1))
+            else:
+                processed.append(d)
+        return concat(processed, axis=1)
+
+    class DataFrame(ps.DF):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if kwargs is None: kwargs = {}
+            has_no_data = False
+            for a in args:
+                if isinstance(a, cls) and not (hasattr(a, '_data_tensor') and getattr(a, '_data_tensor') is not None):
+                    has_no_data = True
+                    break
+            
+            if has_no_data:
+                # Symbolic execution for PyTorch functions
+                df = next(a for a in args if isinstance(a, cls))
+                processed_args = []
+                for a in args:
+                    if a is df:
+                        continue # variadic_op prepends self.id automatically
+                    if isinstance(a, cls):
+                        processed_args.append(a.id)
+                    elif isinstance(a, torch.Tensor):
+                        p_id = df.ctx.get_next_id('param_')
+                        df.ctx.register_parameter(a, p_id)
+                        processed_args.append(p_id)
+                    else:
+                        processed_args.append(a)
+                        
+                processed_kwargs = {}
+                for k, v in kwargs.items():
+                    if isinstance(v, cls):
+                        processed_kwargs[k] = v.id
+                    elif isinstance(v, torch.Tensor):
+                        p_id = df.ctx.get_next_id('param_')
+                        df.ctx.register_parameter(v, p_id)
+                        processed_kwargs[k] = p_id
+                    else:
+                        processed_kwargs[k] = v
+                
+                func_name = func.__name__ if hasattr(func, '__name__') else str(func)
+                return df.variadic_op(f'torch.{func_name}', *processed_args, **processed_kwargs)
+
+            # Eager execution
+            def unwrap(x):
+                if isinstance(x, cls):
+                    if hasattr(x, '_data_tensor') and x._data_tensor is not None: return x._data_tensor
+                    if hasattr(x, 'values') and getattr(x, 'values') is not None: return x.values
+                    raise ValueError(f"Cannot eagerly evaluate PyTorch function on DataFrame without data. Variable: {x.id if hasattr(x, 'id') else x}")
+                if isinstance(x, (list, tuple)): return type(x)(unwrap(i) for i in x)
+                return x
+            return func(*[unwrap(a) for a in args], **{k: unwrap(v) for k, v in kwargs.items()})
+
+        @classmethod
+        def from_uri(cls, uri: str, ctx: Optional[Any]=None, registry: Optional[Any]=None) -> 'DataFrame':
+            if ctx is None:
+                from ursina_torch.ssa import CTX
+                ctx = CTX()
+            return super().from_uri(uri, ctx=ctx, registry=registry)
+
+        @classmethod
+        def load(cls, uri: str, ctx: Optional[Any]=None, registry: Optional[Any]=None) -> 'DataFrame':
+            return cls.from_uri(uri, ctx=ctx, registry=registry)
+
+        def cast_to(self, target_type: str) -> 'DataFrame':
+            return self.variadic_op('cast', target_type=target_type)
+
+        def sync_source_id(self, col_name: str, canonical_id: str, unified_dict: list):
+            if not getattr(self, "cols", None) or col_name not in self.cols:
+                return
+            
+            self.metadata.setdefault("source_ids", {})[col_name] = canonical_id
+            old_dict = self.metadata.get("string_mappings", {}).get(col_name, [])
+            self.metadata.setdefault("string_mappings", {})[col_name] = unified_dict
+            
+            if hasattr(self, "_data_tensor") and self._data_tensor is not None:
+                if len(old_dict) > 0 and len(unified_dict) > 0:
+                    col_idx = self.cols.index(col_name)
+                    old_tensor = self._data_tensor[:, col_idx]
+                    
+                    mapping = torch.zeros(len(old_dict), dtype=torch.long)
+                    for old_i, word in enumerate(old_dict):
+                        new_i = unified_dict.index(word) if word in unified_dict else 0
+                        mapping[old_i] = new_i
+                        
+                    new_tensor = mapping[old_tensor.long()]
+                    self._data_tensor[:, col_idx] = new_tensor.to(self._data_tensor.dtype)
+
+        def is_null(self) -> 'DataFrame':
+            """ Returns a DataFrame with boolean mask indicating nulls. 
+            Null, None, or NaN are represented as 0 in tensors. """
+            if not self.columns:
+                return self
+            col = self.columns[0]
+            t = self.select([col]).to_tensor()
+            mask = (t == 0).bool()
+            return DataFrame(data={'result': mask}, ctx=self.ctx)
+
+        def _get_semantic_type(self, col=None):
+            if col is None and getattr(self, "cols", None):
+                col = self.cols[0]
+            if col is None: return "FLOAT"
+            res = self.metadata.get("original_dtypes", {}).get(col, "FLOAT")
+            if res == "FLOAT":
+                pass
+            return res
+
+        def _check_fuzzy_op(self, other, op_name):
+            t1 = self._get_semantic_type()
+            t2 = other._get_semantic_type() if hasattr(other, "_get_semantic_type") else "FLOAT"
+            if op_name in ["AND", "OR"]:
+                if t1 not in ["FUZZYMV", "BOOLEAN"] or t2 not in ["FUZZYMV", "BOOLEAN"]:
+                    raise TypeError(f"{op_name} requires FUZZYMV or BOOLEAN, got {t1} and {t2}")
+            elif op_name in ["ADD", "SUB", "MUL", "DIV"]:
+                if t1 == "FUZZYMV" or t2 == "FUZZYMV":
+                    raise TypeError(f"Arithmetic {op_name} forbidden with FUZZYMV. Explicit CAST required. got {t1} and {t2}")
+
+        def cast_to(self, target_type: str):
+            res = self.variadic_op('cast', target_type=target_type)
+            res.metadata = getattr(self, "metadata", {}).copy()
+            if getattr(res, "cols", None):
+                res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = target_type
+            return res
+
+        def fuzzy_and(self, other, variant='DEFAULT'):
+            self._check_fuzzy_op(other, "AND")
+            if variant == 'DEFAULT':
+                res = self._op_internal("torch.minimum", self, other)
+            else:
+                res = self._op_internal("_ops.fuzzy_einstein_and", self, other)
+            res.metadata = getattr(self, "metadata", {}).copy()
+            if getattr(res, "cols", None):
+                res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
+            return res
+
+        def fuzzy_or(self, other, variant='DEFAULT'):
+            self._check_fuzzy_op(other, "OR")
+            if variant == 'DEFAULT':
+                res = self._op_internal("torch.maximum", self, other)
+            else:
+                res = self._op_internal("_ops.fuzzy_einstein_or", self, other)
+            res.metadata = getattr(self, "metadata", {}).copy()
+            if getattr(res, "cols", None):
+                res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
+            return res
+
+        def fuzzy_not(self):
+            t1 = self._get_semantic_type()
+            if t1 not in ["FUZZYMV", "BOOLEAN"]:
+                raise TypeError(f"NOT requires FUZZYMV or BOOLEAN, got {t1}")
+            if t1 == "BOOLEAN":
+                res = self._op_internal("torch.bitwise_not", self, None)
+            else:
+                res = torch.sub(1.0, self)
+            res.metadata = getattr(self, "metadata", {}).copy()
+            if getattr(res, "cols", None):
+                res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
+            return res
+
+        def __add__(self, other):
+            self._check_fuzzy_op(other, "ADD")
+            return torch.add(self, other)
+
+        def __sub__(self, other):
+            self._check_fuzzy_op(other, "SUB")
+            return torch.sub(self, other)
+
+        def __mul__(self, other):
+            self._check_fuzzy_op(other, "MUL")
+            return torch.mul(self, other)
+
+        def __truediv__(self, other):
+            self._check_fuzzy_op(other, "DIV")
+            return torch.div(self, other)
+
+        def union(self, other: 'DataFrame') -> 'DataFrame':
+            if self.cols != other.cols:
+                raise ValueError(f'Cannot union DataFrames with different columns: {self.cols} vs {other.cols}')
+            for c1, c2 in zip(self.columns, other.columns):
+                meta1 = getattr(self, 'metadata', {})
+                meta2 = getattr(other, 'metadata', {})
+                if meta1.get('original_dtypes', {}).get(c1) == 'string' or meta2.get('original_dtypes', {}).get(c2) == 'string':
+                    if meta1.get('source_ids', {}).get(c1) != meta2.get('source_ids', {}).get(c2) or meta1.get('source_ids', {}).get(c1) is None:
+                        from solidthon.system import system
+                        system.exit_sandbox()
+                        import os
+                        if os.environ.get('URSINA_ALLOW_GRAPH_BREAK', '1') == '1':
+                            import logging
+                            logging.getLogger(__name__).warning('Graph break: Falling back to Pandas for UNION')
+                            pd_self = self.to_pandas()
+                            pd_other = other.to_pandas()
+                            import pandas as pd
+                            pd_res = pd.concat([pd_self, pd_other]).reset_index(drop=True)
+                            from ursina_torch.conversion import from_pandas
+                            return from_pandas(pd_res, self.ctx, string_strategy='embeddings')
+                        else:
+                            from ursina_torch.exceptions import GraphBreakException
+                            raise GraphBreakException(f'Graph break during UNION on column {c1} due to source_id mismatch')
+            new_data = {}
+            for c in self.columns:
+                t1 = self.select([c]).to_tensor()
+                t2 = other.select([c]).to_tensor()
+                new_data[c] = torch.cat([t1, t2], dim=0)
+            res = DataFrame(data=new_data, ctx=self.ctx)
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def distinct(self) -> 'DataFrame':
+            for c in self.columns:
+                if getattr(self, 'metadata', {}).get('original_dtypes', {}).get(c) == 'string':
+                    from solidthon.system import system
+                    system.exit_sandbox()
+                    import os
+                    if os.environ.get('URSINA_ALLOW_GRAPH_BREAK', '1') == '1':
+                        import logging
+                        logging.getLogger(__name__).warning('Graph break: Falling back to Pandas for DISTINCT')
+                        pd_self = self.to_pandas()
+                        import pandas as pd
+                        pd_res = pd_self.drop_duplicates().reset_index(drop=True)
+                        from ursina_torch.conversion import from_pandas
+                        return from_pandas(pd_res, self.ctx, string_strategy='embeddings')
+                    else:
+                        from ursina_torch.exceptions import GraphBreakException
+                        raise GraphBreakException(f'Graph break during DISTINCT on string column {c}')
+            if not self.columns:
+                return self
+            tensors = [self.select([c]).to_tensor() for c in self.columns]
+            concatenated = torch.cat(tensors, dim=1)
+            unique_tensor = torch.unique(concatenated, dim=0)
+            new_data = {}
+            curr_idx = 0
+            for c, t in zip(self.columns, tensors):
+                dim = t.shape[1]
+                new_data[c] = unique_tensor[:, curr_idx:curr_idx + dim]
+                curr_idx += dim
+            res = DataFrame(data=new_data, ctx=self.ctx)
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def select(self, cols: list[str]) -> 'DataFrame':
+            # Resolve any column names to actual columns in self.cols using normalized matching
+            resolved_cols = []
+            for c in cols:
+                if c in self.cols:
+                    resolved_cols.append(c)
+                else:
+                    import re
+                    norm_target = re.sub(r'[^a-zA-Z0-9_]', '', str(c).lower())
+                    match = None
+                    for actual_col in self.cols:
+                        if re.sub(r'[^a-zA-Z0-9_]', '', str(actual_col).lower()) == norm_target:
+                            match = actual_col
+                            break
+                    resolved_cols.append(match if match is not None else c)
+            cols = resolved_cols
+            res = super().select(cols)
+            if res.prev_ops and res.prev_ops.op_type == 'select':
+                col_widths = getattr(self, '_col_widths', {}).copy()
+                if len(self.cols) == 1 and self.shape and len(self.shape) > 1:
+                    col_widths[self.cols[0]] = self.shape[1]
+                elif hasattr(self, '_values_cache'):
+                    for c, v in self._values_cache.items():
+                        if c not in col_widths:
+                            col_widths[c] = v.shape[1] if (hasattr(v, 'shape') and v.shape and len(v.shape) > 1) else 1
+                
+                col_starts = {}
+                curr_idx = 0
+                for c in self.cols:
+                    col_starts[c] = curr_idx
+                    curr_idx += col_widths.get(c, 1)
+                
+                physical_indices = []
+                for c in cols:
+                    if c in col_starts:
+                        start = col_starts[c]
+                        w = col_widths.get(c, 1)
+                        physical_indices.extend(list(range(start, start + w)))
+                if physical_indices:
+                    res.prev_ops.params['cols_idx'] = ','.join(map(str, physical_indices))
+
+            if self.shape:
+                if 'physical_indices' in locals() and physical_indices:
+                    res.shape = (self.shape[0], len(physical_indices))
+                else:
+                    res.shape = (self.shape[0], len(cols))
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            for meta_key in ['original_dtypes', 'string_mappings']:
+                if meta_key in res.metadata:
+                    new_meta = {}
+                    for old_c, new_c in zip(cols, res.cols):
+                        if old_c in res.metadata[meta_key]:
+                            new_meta[new_c] = res.metadata[meta_key][old_c]
+                    res.metadata[meta_key] = new_meta
+            # print(f'DEBUG select RETURNED. res.metadata: {res.metadata}') #never activate this
+            if hasattr(self, '_data_tensor'):
+                indices = []
+                valid = True
+                for c in cols:
+                    if c in self.cols:
+                        indices.append(self.cols.index(c))
+                    else:
+                        valid = False
+                        break
+                if valid and len(indices) == len(cols):
+                    res._data_tensor = self._data_tensor[:, indices]
+            if hasattr(self, '_mask_tensor'):
+                res._mask_tensor = self._mask_tensor
+            return res
+
+        def sum(self) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.sum', inputs=[self.id])
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=[f'{c}_sum' for c in self.cols], types=self.types, db_name=f'{self.db_name}_sum', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+
+        def mean(self) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.mean', inputs=[self.id])
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=[f'{c}_mean' for c in self.cols], types=self.types, db_name=f'{self.db_name}_mean', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+
+        def min(self) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.min', inputs=[self.id])
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=[f'{c}_min' for c in self.cols], types=self.types, db_name=f'{self.db_name}_min', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+
+        def max(self) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.max', inputs=[self.id])
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=[f'{c}_max' for c in self.cols], types=self.types, db_name=f'{self.db_name}_max', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+
+        def std(self, unbiased=True) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.std', inputs=[self.id], params={'unbiased': unbiased})
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=[f'{c}_std' for c in self.cols], types=self.types, db_name=f'{self.db_name}_std', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+
+        def var(self, unbiased=True) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.var', inputs=[self.id], params={'unbiased': unbiased})
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=[f'{c}_var' for c in self.cols], types=self.types, db_name=f'{self.db_name}_var', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+
+        def where(self, mask: 'DataFrame', method: str='hard') -> 'DataFrame':
+            """
+            Filter rows based on a boolean mask.
+            
+            Args:
+                mask (DataFrame): A DataFrame/Series representing the boolean mask (or float mask for soft).
+                method (str): 'hard' for standard selection, 'soft' for multiplicative masking.
+            """
+            if method == 'hard':
+                return self.hard_filter(mask)
+            elif method == 'soft':
+                return self.soft_filter(mask)
+            else:
+                raise ValueError(f'Unknown filter method: {method}')
+
+        def case_when(self, cases: list, default=None, col_name: str='case_when_result') -> 'DataFrame':
+            """
+            Implements SQL logical CASE WHEN.
+            
+            Args:
+               cases: List of tuples (condition_mask, value). 
+                      Value can be a scalar or a DataFrame (col).
+                      Condition is a boolean mask DataFrame.
+               default: Default value (scalar or DataFrame) if no condition met.
+               col_name: Name of the resulting column.
+               
+            Returns:
+               DataFrame: A single-column DataFrame with the result.
+               
+            Note:
+               This maps to `variadic_op` with op_type='case_when'.
+               The backend (codegen) will implement the logic (e.g. torch.where chain).
+            """
+            inputs = []
+            for mask, val in cases:
+                if not isinstance(mask, DataFrame):
+                    raise ValueError('Mask must be DataFrame')
+                inputs.append(mask)
+                inputs.append(val)
+            if default is not None:
+                inputs.append(default)
+            op_inputs = [x.id if isinstance(x, DataFrame) else x for x in inputs]
+            _new_id = self.ctx.get_next_id()
+            case_specs = []
+            flat_inputs = []
+            for i, (mask, val) in enumerate(cases):
+                flat_inputs.append(mask.id)
+                mask_idx = len(flat_inputs) - 1
+                if isinstance(val, DataFrame):
+                    flat_inputs.append(val.id)
+                    case_specs.append({'type': 'df', 'idx': len(flat_inputs) - 1, 'mask_idx': mask_idx})
+                else:
+                    case_specs.append({'type': 'scalar', 'val': val, 'mask_idx': mask_idx})
+            default_spec = None
+            if default is not None:
+                if isinstance(default, DataFrame):
+                    flat_inputs.append(default.id)
+                    default_spec = {'type': 'df', 'idx': len(flat_inputs) - 1}
+                else:
+                    default_spec = {'type': 'scalar', 'val': default}
+            node = ps.IRNode(target_id=_new_id, op_type='case_when', func_name='case_when', inputs=flat_inputs, params={'cases': case_specs, 'default': default_spec, 'col_name': col_name})
+            self.ctx.register_node(node)
+            return DataFrame(ctx=self.ctx, cols=[col_name], types=[torch.float32], prev_ops=node, id=_new_id)
+
+        def __init__(self, *args, requires_grad: bool=False, is_parameter: bool=False, shape: tuple=None, init: str='randn', source_id: str=None, **kwargs):
+            """
+            Polymorphic Constructor.
+            Supports:
+            1. Standard DF usage: DF(ctx, cols, types, ...)
+            2. Wrapper usage: DataFrame(data:dict|Tensor, ctx=ctx)
+            """
+            data = None
+            if len(args) == 1 and isinstance(args[0], (dict, torch.Tensor)):
+                data = args[0]
+                args = ()
+            elif 'data' in kwargs:
+                data = kwargs['data']
+                del kwargs['data']
+            init_param = kwargs.pop('init_param', None)
+            in_place = kwargs.pop('in_place', kwargs.get('inplace', False))
+            if init_param is not None:
+                if not requires_grad and hasattr(init_param, 'requires_grad'):
+                    requires_grad = init_param.requires_grad
+                ctx = kwargs.get('ctx', None)
+                if ctx is None and len(args) > 0 and isinstance(args[0], ps.CTX):
+                    ctx = args[0]
+                if not ctx:
+                    pass
+                if 'optimized' not in kwargs:
+                    kwargs['optimized'] = requires_grad
+                import pandas as pd
+                if isinstance(init_param, pd.DataFrame):
+                    init_param = torch.tensor(init_param.values, dtype=torch.float32)
+                _id = kwargs.get('id', source_id)
+                if _id is None:
+                    _id = ctx.new_uuid()
+                ctx.register_parameter(init_param, _id, optimized=kwargs.get('optimized', requires_grad), inplace=in_place)
+                if _id in ctx.ops_log:
+                    self.prev_ops = ctx.ops_log[_id]
+                    self._data_tensor = init_param
+                else:
+                    raise RuntimeError(f'Failed to register parameter {_id}')
+                if shape is None and hasattr(init_param, 'shape'):
+                    if len(init_param.shape) == 2:
+                        shape = init_param.shape
+                    elif len(init_param.shape) == 1:
+                        shape = (1, init_param.shape[0])
+                        pass
+                cols = kwargs.get('cols', None)
+                types = kwargs.get('types', None)
+                if cols is None and len(args) > 1:
+                    cols = args[1]
+                if types is None and len(args) > 2:
+                    types = args[2]
+                if shape and len(shape) == 1:
+                    shape = (1, shape[0])
+                if cols and shape and len(shape) >= 2 and len(cols) == 1 and shape[-1] > 1:
+                    cols = [f'{cols[0]}_{i}' for i in range(shape[-1])]
+                if cols and types is None:
+                    types = [torch.float32] * len(cols)
+                elif types and cols and len(types) != len(cols):
+                    types = [types[0]] * len(cols)
+                super().__init__(ctx=ctx, cols=cols, types=types, db_name=_id, prev_ops=self.prev_ops, id=_id, shape=shape)
+                if not self.cols and shape:
+                    self.cols = [f'col_{i}' for i in range(shape[1])]
+                    self.types = [torch.float32] * shape[1]
+                    self.columns_dict = {k: i for i, k in enumerate(self.cols)}
+                    self.type_dict = {k: self.types[i] for i, k in enumerate(self.cols)}
+                self._mask_tensor = None
+                self.chunk_size = None
+                return
+            if data is not None:
+                ctx = kwargs.pop('ctx', None)
+                if ctx is None:
+                    raise ValueError('Context (ctx) is required when creating DataFrame from data. Usage: pp.DataFrame(data, ctx=ctx)')
+                if isinstance(data, torch.Tensor):
+                    data = {'col_0': data}
+                cols = list(data.keys())
+                types = [torch.float32] * len(cols)
+                vals = list(data.values())
+                is_symbolic = vals and any(isinstance(v, (ps.DF, DataFrame, OptimizedWrapper, LazyInitializer)) for v in vals)
+                if shape is None:
+                    if vals:
+                        rows = 1
+                        total_width = 0
+                        for v in vals:
+                            if hasattr(v, 'shape') and v.shape is not None:
+                                rows = v.shape[0] if len(v.shape) > 0 else 1
+                                if len(v.shape) > 1:
+                                    total_width += v.shape[1]
+                                else:
+                                    total_width += 1
+                            elif hasattr(v, 'cols') and getattr(v, 'cols', None):
+                                total_width += len(v.cols)
+                            elif getattr(v, '__class__', None) and 'OptimizedWrapper' in v.__class__.__name__:
+                                if hasattr(v.inner, 'shape') and v.inner.shape is not None:
+                                    w = v.inner.shape
+                                    if isinstance(w, tuple) and len(w) > 1:
+                                        total_width += w[1]
+                                    elif isinstance(w, tuple) and len(w) == 1:
+                                        total_width += w[0]
+                                    else:
+                                        total_width += int(w)
+                                else:
+                                    total_width += 1
+                            elif getattr(v, '__class__', None) and 'LazyInitializer' in v.__class__.__name__:
+                                if hasattr(v, 'shape') and v.shape is not None:
+                                    w = v.shape
+                                    if isinstance(w, tuple) and len(w) > 1:
+                                        total_width += w[1]
+                                    elif isinstance(w, tuple) and len(w) == 1:
+                                        total_width += w[0]
+                                    else:
+                                        total_width += int(w)
+                                else:
+                                    total_width += 1
+                            elif isinstance(v, (list, tuple)):
+                                rows = len(v)
+                                total_width += 1
+                            else:
+                                total_width += 1
+                        shape = (rows, total_width) if total_width > len(cols) else (rows, len(cols))
+                    else:
+                        shape = (0, 0)
+                _new_id = ctx.get_next_id()
+                super().__init__(ctx=ctx, cols=cols, types=types, db_name=_new_id, id=_new_id, shape=shape, **kwargs)
+                if is_symbolic:
+                    processed_vals = []
+                    for v in vals:
+                        if isinstance(v, (ps.DF, DataFrame)):
+                            processed_vals.append(v)
+                        elif isinstance(v, OptimizedWrapper):
+                            if isinstance(v.inner, LazyInitializer):
+                                v_tensor = v.inner.resolve(shape[0])
+                            else:
+                                v_tensor = torch.tensor([v.inner], dtype=torch.float32) if isinstance(v.inner, (int, float)) else v.inner
+                            if len(v_tensor.shape) == 1 and v_tensor.shape[0] == 1 and shape[0] > 1:
+                                v_tensor = v_tensor.expand(shape[0]).clone()
+                            c_df = DataFrame(init_param=v_tensor, ctx=ctx, requires_grad=True, in_place=v.inplace)
+                            processed_vals.append(c_df)
+                        elif isinstance(v, LazyInitializer):
+                            v_tensor = v.resolve(shape[0])
+                            c_df = DataFrame(data={'const': v_tensor}, ctx=ctx)
+                            processed_vals.append(c_df)
+                        else:
+                            v_tensor = torch.tensor([v], dtype=torch.float32) if isinstance(v, (int, float)) else v
+                            c_df = DataFrame(data={'const': v_tensor}, ctx=ctx)
+                            processed_vals.append(c_df)
+                    node = ps.IRNode(target_id=_new_id, op_type='combine_dfs', func_name='pp.combine_dfs', inputs=[v.id for v in processed_vals], params={})
+                    ctx.register_node(node)
+                    self.prev_ops = node
+                    self.metadata = getattr(self, 'metadata', {}).copy()
+                    self._col_meta = getattr(self, '_col_meta', {}).copy()
+                    for k in ['string_mappings', 'one_hot_groups', 'embeddings_needed', 'source_ids', 'original_dtypes']:
+                        if k not in self.metadata:
+                            self.metadata[k] = {} if k != 'embeddings_needed' else []
+                    for new_col, v in data.items():
+                        #print(f'DEBUG __init__ symbolic: new_col={new_col}, isinstance(DataFrame)={isinstance(v, DataFrame)}, type={type(v)}')
+                        if isinstance(v, DataFrame) and len(v.cols) == 1:
+                            old_c = v.cols[0]
+                            old_meta = getattr(v, 'metadata', {})
+                            for k in ['string_mappings', 'one_hot_groups', 'source_ids', 'original_dtypes']:
+                                if old_c in old_meta.get(k, {}):
+                                    self.metadata[k][new_col] = old_meta[k][old_c]
+                            old_col_meta = getattr(v, '_col_meta', {})
+                            if old_c in old_col_meta:
+                                self._col_meta[new_col] = old_col_meta[old_c]
+                    self._values_cache = {c: processed_vals[i] for i, c in enumerate(cols)}
+                    self._col_widths = {}
+                    for i, (c, v) in enumerate(data.items()):
+                        pv = processed_vals[i] if i < len(processed_vals) else None
+                        if hasattr(pv, 'shape') and pv.shape and len(pv.shape) > 1:
+                            self._col_widths[c] = pv.shape[1]
+                        elif hasattr(v, 'shape') and v.shape and len(v.shape) > 1:
+                            self._col_widths[c] = v.shape[1]
+                        elif hasattr(v, 'cols') and v.cols and len(v.cols) > 1:
+                            self._col_widths[c] = len(v.cols)
+                        elif getattr(v, '_col_widths', None) and c in v._col_widths:
+                            self._col_widths[c] = v._col_widths[c]
+                        else:
+                            self._col_widths[c] = 1
+                else:
+                    node = ps.IRNode(target_id=_new_id, op_type='external_tensor', func_name='external', inputs=[], params={'source_obj': _new_id, 'optimized': requires_grad, 'inplace': True})
+                    ctx.register_node(node)
+                    self.prev_ops = node
+                    ctx.exec_locals[_new_id] = self
+                    self._values_cache = data
+                    self._col_widths = {}
+                    for c, v in data.items():
+                        if hasattr(v, 'shape') and v.shape and len(v.shape) > 1:
+                            self._col_widths[c] = v.shape[1]
+                        else:
+                            self._col_widths[c] = 1
+            else:
+                super().__init__(*args, shape=shape, **kwargs)
+            if requires_grad or is_parameter:
+                if shape is None:
+                    shape = (1, len(self.cols))
+                if source_id is not None and init == 'randn':
+                    init = 'from_data'
+                param_op = ps.IRNode(target_id=self.id, op_type='parameter', func_name='nn.Parameter', inputs=[], params={'shape': shape, 'init': init, 'source_id': source_id, 'requires_grad': requires_grad})
+                self.ctx.register_node(param_op)
+            if self.cols is None:
+                self.resolve_schema()
+                if self.cols is None:
+                    self.cols = []
+            self.columns = Index(self.cols)
+            self.is_parameter = is_parameter or requires_grad
+            self._mask_tensor = None
+            self.chunk_size = None
+
+        @property
+        def values(self):
+            if hasattr(self, '_values_cache'):
+                vals = list(self._values_cache.values())
+                if len(vals) == 1:
+                    return vals[0]
+                try:
+                    vals_expanded = []
+                    for v in vals:
+                        if isinstance(v, (int, float, bool)):
+                            vals_expanded.append(torch.tensor([v], dtype=torch.float32))
+                        elif getattr(v, 'ndim', 0) == 1:
+                            vals_expanded.append(v.unsqueeze(1))
+                        else:
+                            vals_expanded.append(v)
+                    return torch.cat(vals_expanded, dim=1)
+                except Exception:
+                    return vals
+            if hasattr(self, '_data_tensor'):
+                return self.to_tensor()
+            return None
+
+        def inverse_transform(self, tensor_or_array):
+            """
+            Decodes hashes back to strings if dictionary is present.
+            """
+            if not self._dictionary:
+                return tensor_or_array
+            data = tensor_or_array.flatten().tolist() if isinstance(tensor_or_array, (torch.Tensor, np.ndarray)) else tensor_or_array
+            decoded = []
+            for val in data:
+                val_int = int(val)
+                if val_int in self._dictionary:
+                    decoded.append(self._dictionary[val_int])
+                else:
+                    decoded.append(val)
+            return decoded
+
+        def head(self, n: int=5) -> 'DataFrame':
+            """Selects first N rows (SSA op). Respects lazy mask."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            new_shape = self.shape
+            if new_shape and len(new_shape) > 0:
+                new_shape = (min(n, new_shape[0]), *new_shape[1:])
+            res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=_new_id, prev_ops=ps.IRNode(target_id=_new_id, op_type='head', func_name='head', inputs=[self.id], params={'n': n}), id=_new_id, shape=new_shape)
+            if hasattr(self, '_data_tensor'):
+                data = self._data_tensor
+                if self._mask_tensor is not None:
+                    data = data[self._mask_tensor]
+                res._data_tensor = data[:n]
+                res.shape = res._data_tensor.shape
+            if hasattr(self, '_dictionary'):
+                res._dictionary = self._dictionary
+            return res
+
+        def tail(self, n: int=5) -> 'DataFrame':
+            """Selects last N rows (SSA op)."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            new_shape = self.shape
+            if new_shape and len(new_shape) > 0:
+                new_shape = (min(n, new_shape[0]), *new_shape[1:])
+            res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=_new_id, prev_ops=ps.IRNode(target_id=_new_id, op_type='tail', func_name='tail', inputs=[self.id], params={'n': n}), id=_new_id, shape=new_shape)
+            if hasattr(self, '_data_tensor'):
+                data = self._data_tensor
+                if self._mask_tensor is not None:
+                    data = data[self._mask_tensor]
+                res._data_tensor = data[-n:]
+                res.shape = res._data_tensor.shape
+            if hasattr(self, '_dictionary'):
+                res._dictionary = self._dictionary
+            return res
+
+        def _preview_head(self, n=5):
+            """Standard preview logic."""
+            if hasattr(self, '_data_tensor'):
+                t = self._data_tensor[:n]
+                if getattr(self, '_dictionary', None):
+                    return self.inverse_transform(t)
+                return t
+            return 'No data attached'
+
+        def compute_schema(self, op: ps.IRNode, input_schemas: List[ps.Schema]) -> ps.Schema:
+            if op.op_type == 'concat':
+                axis = op.params.get('axis', 0)
+                if axis == 1:
+                    total_cols = 0
+                    new_cols = []
+                    new_types = []
+                    rows_dim = None
+                    for i, s in enumerate(input_schemas):
+                        if s and s.shape:
+                            if len(s.shape) > 1:
+                                total_cols += s.shape[1]
+                                if rows_dim is None:
+                                    rows_dim = s.shape[0]
+                            else:
+                                total_cols += 1
+                                if rows_dim is None:
+                                    rows_dim = s.shape[0]
+                        if s and s.columns:
+                            new_cols.extend(s.columns)
+                        if s and s.types:
+                            new_types.extend(s.types)
+                    new_shape = (rows_dim if rows_dim else 1, total_cols)
+                    return ps.Schema(columns=new_cols, types=new_types, shape=new_shape)
+                elif input_schemas and input_schemas[0]:
+                    return input_schemas[0]
+            if op.op_type == 'view':
+                schema_in = input_schemas[0]
+                target_shape = op.params.get('shape')
+                if schema_in and target_shape:
+                    final_shape = list(target_shape)
+                    if -1 in final_shape:
+                        if schema_in.shape:
+                            N = schema_in.shape[0]
+                            final_shape = [N if x == -1 else x for x in final_shape]
+                    return ps.Schema(columns=schema_in.columns, types=schema_in.types, shape=tuple(final_shape))
+                if schema_in:
+                    return schema_in
+            if op.op_type == 'linear':
+                schema_in = input_schemas[0]
+                out_features = op.params.get('out_features', 1)
+                new_shape = None
+                if schema_in and schema_in.shape:
+                    new_shape = (schema_in.shape[0], out_features)
+                new_cols = [f'{op.target_id}_{i}' for i in range(out_features)]
+                new_types = [torch.float32] * out_features
+                return ps.Schema(columns=new_cols, types=new_types, shape=new_shape)
+            if op.op_type == 'select':
+                cols_idx = op.params.get('cols_idx')
+                if cols_idx is not None and input_schemas[0]:
+                    indices = [int(i) for i in cols_idx.split(',')] if cols_idx else []
+                    src_cols = input_schemas[0].columns
+                    src_types = input_schemas[0].types
+                    new_cols = []
+                    new_types = []
+                    for i in indices:
+                        if i < len(src_cols):
+                            new_cols.append(src_cols[i])
+                            new_types.append(src_types[i])
+                        else:
+                            new_cols.append(f'unknown_{i}')
+                            new_types.append(torch.float32)
+                    new_shape = list(input_schemas[0].shape) if input_schemas[0].shape else None
+                    if new_shape:
+                        new_shape[1] = len(new_cols)
+                    return ps.Schema(columns=new_cols, types=new_types, shape=tuple(new_shape) if new_shape else None)
+            elif op.op_type == 'concat':
+                axis = op.params.get('axis', 0)
+                if axis == 1:
+                    new_cols = []
+                    new_types = []
+                    total_width = 0
+                    batch_dim = None
+                    for s in input_schemas:
+                        if s:
+                            new_cols.extend(s.columns)
+                            new_types.extend(s.types)
+                            if s.shape:
+                                if batch_dim is None:
+                                    batch_dim = s.shape[0]
+                                width = s.shape[1] if len(s.shape) > 1 else 1
+                                total_width += width
+                    new_shape = (batch_dim, total_width) if batch_dim is not None else None
+                    return ps.Schema(columns=new_cols, types=new_types, shape=new_shape)
+                elif input_schemas and input_schemas[0]:
+                    return input_schemas[0]
+            elif op.op_type == 'binary_op':
+                if op.func_name == 'torch.matmul':
+                    schema_a = input_schemas[0]
+                    schema_b = input_schemas[1]
+                    n = schema_a.shape[0] if schema_a and schema_a.shape else None
+                    m = schema_b.shape[1] if schema_b and schema_b.shape and (len(schema_b.shape) > 1) else 1
+                    new_shape = (n, m) if n is not None else None
+                    if schema_b and schema_b.columns:
+                        new_cols = schema_b.columns
+                        new_types = schema_b.types
+                    else:
+                        new_cols = [f'c{i}' for i in range(m)] if m else []
+                        new_types = [torch.float32] * len(new_cols)
+                    return ps.Schema(columns=new_cols, types=new_types, shape=new_shape)
+                elif input_schemas and input_schemas[0]:
+                    return input_schemas[0]
+            elif op.op_type == 'variadic_op':
+                if 'embedding' in op.func_name or op.func_name == 'F.embedding':
+                    dim = 16
+                    if len(input_schemas) > 1 and input_schemas[1] and input_schemas[1].shape:
+                        dim = input_schemas[1].shape[1]
+                    schema_in = input_schemas[0]
+                    new_shape = None
+                    if schema_in and schema_in.shape:
+                        new_shape = schema_in.shape + (dim,)
+                    return ps.Schema(shape=new_shape)
+                if op.func_name == 'torch.squeeze':
+                    schema_in = input_schemas[0]
+                    if schema_in and schema_in.shape:
+                        dim = None
+                        if len(op.inputs) > 1:
+                            dim = op.inputs[1]
+                        if isinstance(dim, int):
+                            lst = list(schema_in.shape)
+                            if 0 <= dim < len(lst):
+                                del lst[dim]
+                                return ps.Schema(columns=schema_in.columns, types=schema_in.types, shape=tuple(lst))
+                    if schema_in:
+                        return schema_in
+            elif op.op_type == 'groupby_transform':
+                schema_in = input_schemas[0]
+                func = op.params.get('func', 'mean')
+                if schema_in and schema_in.shape:
+                    multiplier = 1
+                    if isinstance(func, list):
+                        multiplier = len(func)
+                    new_shape = list(schema_in.shape)
+                    if len(new_shape) > 1:
+                        new_shape[1] *= multiplier
+                    new_cols = []
+                    new_types = []
+                    if schema_in.columns:
+                        funcs = func if isinstance(func, list) else [func]
+                        for f in funcs:
+                            for c in schema_in.columns:
+                                new_cols.append(f'{c}_{f}')
+                        if schema_in.types:
+                            new_types = schema_in.types * multiplier
+                    return ps.Schema(columns=new_cols, types=new_types, shape=tuple(new_shape))
+            elif op.op_type == 'concat':
+                axis = op.params.get('axis', 0)
+                if axis == 1:
+                    total_cols = 0
+                    new_cols = []
+                    new_types = []
+                    rows_dim = None
+                    for s in input_schemas:
+                        if s and s.shape:
+                            if len(s.shape) > 1:
+                                total_cols += s.shape[1]
+                                if rows_dim is None:
+                                    rows_dim = s.shape[0]
+                            else:
+                                total_cols += 1
+                                if rows_dim is None:
+                                    rows_dim = s.shape[0]
+                        if s and s.columns:
+                            new_cols.extend(s.columns)
+                        if s and s.types:
+                            new_types.extend(s.types)
+                    new_shape = (rows_dim if rows_dim else 1, total_cols)
+                    return ps.Schema(columns=new_cols, types=new_types, shape=new_shape)
+                else:
+                    s0 = input_schemas[0]
+                    if s0:
+                        return s0
+            elif op.op_type == 'window_function':
+                schema_in = self.hash_table.get(op.inputs[0]).resolve_schema() if op.inputs else None
+                rows = schema_in.shape[0] if schema_in and schema_in.shape else None
+                return ps.Schema(columns=['rank'], types=[torch.float32], shape=(rows, 1))
+                rows = schema_in.shape[0] if schema_in and schema_in.shape else None
+                return ps.Schema(columns=['rank'], types=[torch.float32], shape=(rows, 1))
+            elif op.op_type.startswith('dt_'):
+                schema_in = input_schemas[0]
+                rows = schema_in.shape[0] if schema_in and schema_in.shape else None
+                return ps.Schema(columns=['dt_part'], types=[torch.float32], shape=(rows, 1))
+            elif op.op_type == 'shift':
+                schema_in = input_schemas[0]
+                return schema_in
+            elif op.op_type == 'isin':
+                schema_in = input_schemas[0]
+                rows = schema_in.shape[0] if schema_in and schema_in.shape else None
+                return ps.Schema(columns=['isin'], types=[torch.float32], shape=(rows, 1))
+            elif op.op_type == 'isin':
+                schema_in = input_schemas[0]
+                rows = schema_in.shape[0] if schema_in and schema_in.shape else None
+                return ps.Schema(columns=['isin'], types=[torch.float32], shape=(rows, 1))
+            elif op.op_type == 'rolling':
+                return input_schemas[0]
+            elif op.op_type == 'rolling':
+                return input_schemas[0]
+            elif op.op_type in ['fillna', 'interpolate']:
+                return input_schemas[0]
+            elif op.op_type in ['fillna', 'interpolate']:
+                return input_schemas[0]
+            elif op.op_type == 'pivot_table':
+                return ps.Schema(columns=[], types=[], shape=(None, None))
+            elif op.op_type == 'merge':
+                if len(input_schemas) >= 2:
+                    left = input_schemas[0]
+                    right = input_schemas[1]
+                    how = op.params.get('how', 'inner')
+                    new_cols = []
+                    new_types = []
+                    if left and left.columns:
+                        new_cols.extend(left.columns)
+                        new_types.extend(left.types if left.types else [torch.float32] * len(left.columns))
+                    elif left and left.shape:
+                        new_cols.extend([f'c{i}' for i in range(left.shape[1])])
+                        new_types.extend([torch.float32] * left.shape[1])
+                    if how == 'left_anti':
+                        pass
+                    elif right and right.columns:
+                        for i, c in enumerate(right.columns):
+                            if c in new_cols:
+                                new_cols.append(f'{c}_y')
+                            else:
+                                new_cols.append(c)
+                            t = right.types[i] if right.types else torch.float32
+                            new_types.append(t)
+                    return ps.Schema(columns=new_cols, types=new_types, shape=(None, len(new_cols)))
+            elif op.op_type == 'soft_merge':
+                left = input_schemas[0]
+                right = input_schemas[1]
+                new_cols = []
+                new_types = []
+                if left:
+                    new_cols.extend(left.columns)
+                    new_types.extend(left.types)
+                if right:
+                    for c, t in zip(right.columns, right.types):
+                        new_cols.append(f'soft_{c}')
+                        new_types.append(t)
+                rows = left.shape[0] if left and left.shape else None
+                return ps.Schema(columns=new_cols, types=new_types, shape=(rows, len(new_cols)))
+            elif op.op_type == 'hard_merge':
+                left = input_schemas[0]
+                right = input_schemas[1]
+                new_cols = []
+                new_types = []
+                if left:
+                    new_cols.extend(left.columns)
+                    new_types.extend(left.types)
+                if right:
+                    for c, t in zip(right.columns, right.types):
+                        new_cols.append(f'soft_{c}')
+                        new_types.append(t)
+                rows = left.shape[0] if left and left.shape else None
+                return ps.Schema(columns=new_cols, types=new_types, shape=(rows, len(new_cols)))
+            elif op.op_type == 'argsort':
+                schema_in = input_schemas[0]
+                rows = schema_in.shape[0] if schema_in and schema_in.shape else None
+                return ps.Schema(columns=['indices'], types=[torch.int64], shape=(rows, 1))
+            elif op.op_type == 'take':
+                schema_self = input_schemas[0]
+                if schema_self:
+                    return ps.Schema(columns=schema_self.columns, types=schema_self.types, shape=schema_self.shape)
+                return ps.Schema(columns=[], types=[], shape=None)
+            elif op.op_type == 'embedding':
+                schema_in = input_schemas[0]
+                dim = op.params.get('dim', 1)
+                col = op.params.get('col', 'emb')
+                new_shape = None
+                if schema_in and schema_in.shape:
+                    new_shape = (schema_in.shape[0], dim)
+                new_cols = [f'{col}_{i}' for i in range(dim)]
+                new_types = [torch.float32] * dim
+                return ps.Schema(columns=new_cols, types=new_types, shape=new_shape)
+            return super().compute_schema(op, input_schemas)
+
+        @classmethod
+        def from_dataloader(cls, loader, ctx: ps.CTX=None, tensor_idx: int=0, id: str=None, **kwargs) -> DataFrame:
+            """
+            Create a DataFrame by inferring schema from a PyTorch DataLoader.
+            
+            Args:
+                loader: The PyTorch DataLoader.
+                ctx: The SSA Context.
+                tensor_idx: Index of the tensor in the batch tuple (default 0 for inputs).
+                id: Optional symbolic ID for the DataFrame.
+            """
+            if ctx is None:
+                ctx = ps.CTX()
+            try:
+                batch = next(iter(loader))
+            except StopIteration:
+                raise ValueError('DataLoader is empty, cannot infer schema.')
+            if isinstance(batch, (list, tuple)):
+                if tensor_idx >= len(batch):
+                    raise ValueError(f'Batch has {len(batch)} elements, but tensor_idx={tensor_idx} requested.')
+                data = batch[tensor_idx]
+            else:
+                data = batch
+            if not isinstance(data, torch.Tensor):
+                raise ValueError(f'Expected torch.Tensor from loader, got {type(data)}')
+            if data.ndim < 2:
+                raise ValueError('Data tensor must be at least 2D (Batch, Features) to infer schema.')
+            num_features = data.shape[1]
+            cols = [f'x{i}' for i in range(num_features)]
+            types = [data.dtype] * num_features
+            return cls(ctx=ctx, cols=cols, types=types, shape=data.shape, id=id, **kwargs)
+
+        def to_pandas(self, data: Optional[torch.Tensor]=None) -> pd.DataFrame:
+            """Convert a materialized tensor result back to a Pandas DataFrame using column metadata."""
+            if data is None:
+                data = self.to_tensor()
+            df_dict = {}
+            curr_idx = 0
+            one_hot_groups = self.metadata.get('one_hot_groups', {})
+            processed_cols = set()
+            for i, col in enumerate(self.cols):
+                if i < data.shape[1]:
+                    val = data[:, i].detach().cpu().numpy()
+                    mappings = self.metadata.get('string_mappings', {})
+                    if col in mappings:
+                        m = mappings[col]
+                        df_dict[col] = [m[int(round(v)) - 1] if 0 <= int(round(v)) - 1 < len(m) else None for v in val]
+                    else:
+                        df_dict[col] = val
+            return pd.DataFrame(df_dict)
+
+        def to_csv(self, path: str, data: torch.Tensor, **kwargs):
+            self.to_pandas(data).to_csv(path, index=False, **kwargs)
+
+        def to_excel(self, path: str, data: torch.Tensor, **kwargs):
+            self.to_pandas(data).to_excel(path, index=False, **kwargs)
+
+        def to_pickle(self, path: str, data: torch.Tensor, **kwargs):
+            self.to_pandas(data).to_pickle(path, **kwargs)
+
+        def transpose(self, dim0=0, dim1=1) -> 'DataFrame':
+            new_shape = None
+            new_cols = self.cols
+            if self.shape and len(self.shape) >= 2:
+                new_shape = list(self.shape)
+                new_shape[dim0], new_shape[dim1] = (new_shape[dim1], new_shape[dim0])
+                new_shape = tuple(new_shape)
+                if self.cols and len(self.cols) != new_shape[-1]:
+                    new_cols = [f'{self.db_name}_t{i}' for i in range(new_shape[-1])]
+            node = ps.IRNode(target_id=self.ctx.get_next_id(), op_type='transpose', func_name='torch.transpose', inputs=[self.id], params={'dim0': dim0, 'dim1': dim1, 'shape': new_shape})
+            self.ctx.register_node(node)
+            return DataFrame(ctx=self.ctx, cols=new_cols, types=[torch.float32]*len(new_cols) if new_cols else self.types, db_name=node.target_id, prev_ops=node, id=node.target_id, shape=new_shape)
+
+        def squeeze(self, dim: int) -> 'DataFrame':
+            new_shape = list(self.shape) if self.shape else None
+            if new_shape and dim < len(new_shape) and (new_shape[dim] == 1):
+                new_shape.pop(dim)
+            new_shape = tuple(new_shape) if new_shape else None
+            node = ps.IRNode(target_id=self.ctx.get_next_id(), op_type='squeeze', func_name='torch.squeeze', inputs=[self.id], params={'dim': dim})
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=node.target_id, prev_ops=node, id=node.target_id, shape=new_shape)
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            if hasattr(self, '_data_tensor') and self._data_tensor is not None:
+                res._data_tensor = self._data_tensor.squeeze(dim)
+            if hasattr(self, '_dictionary'):
+                res._dictionary = self._dictionary
+            return res
+
+        def __getitem__(self, key: Union[int, str, list[str], tuple, bool]) -> Union['DataFrame', 'Series', torch.Tensor]:
+            if isinstance(key, bool):
+                # Filter rows by boolean literal
+                if key:
+                    return self
+                else:
+                    return self.hard_filter(threshold=2.0) # Always false, threshold > 1.0
+
+            if isinstance(key, int):
+                if key < 0 or key >= len(self.cols):
+                    raise IndexError(f"Column index {key} out of bounds for DataFrame with {len(self.cols)} columns")
+                key = self.cols[key]
+                
+            if isinstance(key, tuple):
+                if len(key) == 2:
+                    if (key[0] is Ellipsis) or (isinstance(key[0], slice) and key[0] == slice(None)):
+                        if isinstance(key[1], list):
+                            if all((isinstance(k, int) for k in key[1])):
+                                return self.iloc(key[1])
+                            elif all((isinstance(k, str) for k in key[1])):
+                                return self.select(cols=key[1])
+                        elif isinstance(key[1], slice):
+                            start, stop, step = key[1].start, key[1].stop, key[1].step
+                            cols = self.cols[start:stop:step]
+                            return self.select(cols=cols)
+
+            if isinstance(key, str):
+                if key not in self.cols:
+                    matches = [c for c in self.cols if c == key or c.startswith(f'{key}_')]
+                    if not matches:
+                        import re
+                        norm_target = re.sub(r'[^a-zA-Z0-9_]', '', key.lower())
+                        for c in self.cols:
+                            if re.sub(r'[^a-zA-Z0-9_]', '', c.lower()) == norm_target:
+                                matches = [c]
+                                break
+                    if matches:
+                        return self.select(cols=matches)
+                cols_to_select = [key]
+                ret = self.select(cols=cols_to_select)
+                ret = ret.squeeze(1)
+                series_obj = Series(ctx=ret.ctx, cols=ret.cols, types=ret.types, db_name=ret.db_name, prev_ops=ret.prev_ops, id=ret.id, shape=ret.shape if hasattr(ret, 'shape') and ret.shape else (self.shape[0], 1) if self.shape else None)
+                if hasattr(self, '_data_tensor'):
+                    indices = [self.cols.index(c) for c in cols_to_select if c in self.cols]
+                    if len(indices) == len(cols_to_select):
+                        series_obj._data_tensor = self._data_tensor[:, indices]
+                elif hasattr(self, '_values_cache'):
+                    series_obj._values_cache = {c: self._values_cache[c] for c in cols_to_select if c in self._values_cache}
+                series_obj.metadata = getattr(ret, 'metadata', {}).copy()
+                # print(f'DEBUG __getitem__ returned series_obj metadata: {series_obj.metadata}')
+                series_obj._col_meta = getattr(ret, '_col_meta', {}).copy()
+                return series_obj
+            elif isinstance(key, (Series, DataFrame, torch.Tensor)):
+                mask_data = None
+                if isinstance(key, torch.Tensor):
+                    mask_data = key
+                elif hasattr(key, '_data_tensor'):
+                    mask_data = key._data_tensor
+                elif hasattr(key, 'values'):
+                    mask_data = key.values
+                if mask_data is not None:
+                    if mask_data.dim() > 1:
+                        mask_data = mask_data.squeeze()
+                    bool_mask = mask_data > 0
+                    res = self.soft_filter(key)
+                    if self._mask_tensor is not None:
+                        res._mask_tensor = self._mask_tensor & bool_mask
+                    else:
+                        res._mask_tensor = bool_mask
+                    if hasattr(self, '_data_tensor'):
+                        res._data_tensor = self._data_tensor
+                        res.shape = res._data_tensor[res._mask_tensor].shape
+                    return res
+                return self.soft_filter(key)
+            elif isinstance(key, slice):
+                _new_id = self.ctx.get_next_id()
+                self.mk_node(_new_id)
+                new_shape = None
+                if self.shape and len(self.shape) > 0:
+                    start, stop, step = key.indices(self.shape[0])
+                    slice_len = max(0, (stop - start + (step - (1 if step > 0 else -1))) // step)
+                    new_shape = (slice_len, *self.shape[1:])
+                ret = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='slice_rows', func_name='slice_rows', inputs=[self.id], params={'start': key.start, 'end': key.stop, 'step': key.step}), id=_new_id, shape=new_shape)
+                if hasattr(self, '_data_tensor') and self._data_tensor is not None:
+                    ret._data_tensor = self._data_tensor[key]
+                    ret.shape = ret._data_tensor.shape
+                return ret
+            else:
+                ret = self.select(cols=key)
+                if hasattr(self, '_data_tensor'):
+                    indices = [self.cols.index(c) for c in key if c in self.cols]
+                    if len(indices) == len(key):
+                        ret._data_tensor = self._data_tensor[:, indices]
+                return ret
+
+        def dot_join(self, other: DataFrame, fx=None, on_left=None, on_right=None, **kwargs) -> DataFrame:
+            """
+            Universal Join / Tensor Contraction primitive.
+            
+            Args:
+                other: The DataFrame (Tensor) to join with.
+                fx: A lambda function `lambda x, y: ...` defining the relationship.
+                on_left: List of columns to join on (left table). Implicitly slices the table.
+                on_right: List of columns to join on (right table).
+            """
+            left_op = self
+            right_op = other
+            if on_left and on_right:
+                left_cols = [on_left] if isinstance(on_left, str) else on_left
+                right_cols = [on_right] if isinstance(on_right, str) else on_right
+                for lc, rc in zip(left_cols, right_cols):
+                    sid_left = getattr(self, 'metadata', {}).get('source_ids', {}).get(lc)
+                    sid_right = getattr(other, 'metadata', {}).get('source_ids', {}).get(rc)
+                    if sid_left and sid_right and (sid_left != sid_right):
+                        raise ValueError(f'Source ID mismatch: {lc} ({sid_left}) vs {rc} ({sid_right})')
+            if on_left:
+                left_op = self[on_left]
+            if on_right:
+                right_op = other[on_right]
+            if fx is None:
+                return left_op.__matmul__(right_op)
+
+            class Tracer:
+
+                def __init__(self, op, left=None, right=None, val=None):
+                    self.op = op
+                    self.left = left
+                    self.right = right
+                    self.val = val
+
+                def __getitem__(self, key):
+                    if isinstance(key, str):
+                        return Tracer('getitem', self, key, val=self.val[key] if self.val is not None else None)
+                    return Tracer('getitem', self, key)
+
+                def __add__(self, other):
+                    return Tracer('add', self, other)
+
+                def __mul__(self, other):
+                    return Tracer('mul', self, other)
+
+                def __sub__(self, other):
+                    return Tracer('sub', self, other)
+
+                def __pow__(self, other):
+                    return Tracer('pow', self, other)
+
+                def __radd__(self, other):
+                    return Tracer('add', other, self)
+
+                def __rmul__(self, other):
+                    return Tracer('mul', other, self)
+            t_left = Tracer('input', val=left_op)
+            t_right = Tracer('input', val=right_op)
+            t1 = Tracer('x')
+            t2 = Tracer('y')
+            try:
+                res = fx(t1, t2)
+            except Exception as e:
+                if 'pp' in str(e):
+                    raise ValueError(f'dot_join tracing failed. Error: {e}')
+                raise e
+
+            def is_matmul_term(node):
+                if isinstance(node, Tracer) and node.op == 'mul':
+                    pass
+                else:
+                    return False
+
+                def get_root(n):
+                    if isinstance(n, Tracer) and n.op == 'getitem':
+                        return get_root(n.left)
+                    if isinstance(n, Tracer):
+                        return n.op
+                    return None
+                l, r = (get_root(node.left), get_root(node.right))
+                return l == 'x' and r == 'y' or (l == 'y' and r == 'x')
+            current = res
+            bias = None
+            is_sum_of_muls = False
+            top_ops = []
+            stack = [res]
+            for _solidthon_iter in range(100000):
+                if not stack:
+                    break
+                node = stack.pop()
+                if isinstance(node, Tracer) and node.op == 'add':
+                    stack.append(node.right)
+                    stack.append(node.left)
+                else:
+                    top_ops.append(node)
+            else:
+                raise SolidthonLoopLimitExceeded('Loop limit of 100000 exceeded.')
+            matmul_terms = 0
+            bias_terms = []
+            for term in top_ops:
+                if is_matmul_term(term):
+                    matmul_terms += 1
+                else:
+                    bias_terms.append(term)
+            if matmul_terms > 0:
+                if bias_terms:
+                    found_bias = None
+                    for b in bias_terms:
+                        if not isinstance(b, Tracer):
+                            found_bias = b
+                            break
+                    if found_bias is not None:
+                        return addmm(found_bias, left_op, right_op.transpose(0, 1))
+                    else:
+                        pass
+                return left_op.__matmul__(right_op.transpose(0, 1))
+            if res.op == 'pow':
+                base = res.left
+                exponent = res.val
+                if base.op == 'sub' and exponent == 2:
+                    if base.left.op == 'x' and base.right.op == 'y' or (base.left.op == 'y' and base.right.op == 'x'):
+                        return left_op.variadic_op('l2_dist', right_op)
+                if base.op == 'abs':
+                    inner = base.left
+                    if inner.op == 'sub' and exponent == 2:
+                        return left_op.variadic_op('l2_dist', right_op)
+            if res.op == 'abs':
+                if res.left.op == 'sub':
+                    return left_op.variadic_op('l1_dist', right_op)
+            raise NotImplementedError(f'Unknown dot_join kernel pattern: {res.op}. Currently supported: x*y (matmul), (x-y)**2 (l2_dist).')
+
+        def rename(self, columns: Union[dict, list, str]) -> 'DataFrame':
+            if isinstance(columns, list):
+                if len(columns) != len(self.cols):
+                    raise ValueError('Length mismatch')
+                new_cols = columns
+            elif isinstance(columns, str):
+                if len(self.cols) == 1:
+                    new_cols = [columns]
+                else:
+                    new_cols = [f'{columns}_{i}' for i in range(len(self.cols))]
+            else:
+                new_cols = [columns.get(c, c) for c in self.cols]
+            res = self.__class__(ctx=self.ctx, cols=new_cols, types=self.types, db_name=self.db_name, prev_ops=self.prev_ops, id=self.id)
+            res.metadata = {'string_mappings': {}, 'one_hot_groups': {}, 'embeddings_needed': [], 'source_ids': {}, 'original_dtypes': {}}
+            old_metadata = getattr(self, 'metadata', {})
+            for old_c, new_c in zip(self.cols, new_cols):
+                if old_c in old_metadata.get('string_mappings', {}):
+                    res.metadata['string_mappings'][new_c] = old_metadata['string_mappings'][old_c]
+                if old_c in old_metadata.get('one_hot_groups', {}):
+                    res.metadata['one_hot_groups'][new_c] = old_metadata['one_hot_groups'][old_c]
+                if old_c in old_metadata.get('source_ids', {}):
+                    res.metadata['source_ids'][new_c] = old_metadata['source_ids'][old_c]
+                if old_c in old_metadata.get('original_dtypes', {}):
+                    res.metadata['original_dtypes'][new_c] = old_metadata['original_dtypes'][old_c]
+            emb_needed = old_metadata.get('embeddings_needed', [])
+            res.metadata['embeddings_needed'] = [new_cols[self.cols.index(c)] if c in self.cols else c for c in emb_needed]
+            res._col_meta = {}
+            old_col_meta = getattr(self, '_col_meta', {})
+            for old_c, new_c in zip(self.cols, new_cols):
+                if old_c in old_col_meta:
+                    res._col_meta[new_c] = old_col_meta[old_c].copy()
+            if hasattr(self, '_data_tensor'):
+                res._data_tensor = self._data_tensor
+            if hasattr(self, '_mask_tensor'):
+                res._mask_tensor = self._mask_tensor
+            return res
+
+        def info(self, buf=None):
+            import sys
+            if buf is None:
+                buf = sys.stdout
+            try:
+                t = self.to_tensor()
+                num_entries = t.shape[0]
+                mem_bytes = t.element_size() * t.nelement()
+                non_null = num_entries
+            except Exception:
+                num_entries = 'Unknown'
+                mem_bytes = 'Unknown'
+                non_null = 'Unknown'
+            buf.write(f"<class '{self.__class__.__module__}.{self.__class__.__name__}'> (SSA ID: {self.id})\n")
+            if isinstance(num_entries, int):
+                buf.write(f'RangeIndex: {num_entries} entries, 0 to {num_entries - 1}\n')
+            else:
+                buf.write(f'RangeIndex: Unknown entries\n')
+            buf.write(f'Data columns (total {len(self.cols)} columns):\n')
+            buf.write(' #   Column      Non-Null Count  Dtype\n')
+            buf.write('---  ------      --------------  -----\n')
+            dtype_counts = {}
+            for i, c in enumerate(self.cols):
+                orig_dt = self.metadata.get('original_dtypes', {}).get(c)
+                dt = orig_dt if orig_dt else str(self.types[i])
+                count_str = f'{non_null} non-null' if isinstance(non_null, int) else 'Unknown non-null'
+                buf.write(f' {i:<3} {c:<11} {count_str:<15} {dt}\n')
+                dtype_counts[dt] = dtype_counts.get(dt, 0) + 1
+            dtype_str = ', '.join((f'{dt}({count})' for dt, count in dtype_counts.items()))
+            buf.write(f'dtypes: {dtype_str}\n')
+            if isinstance(mem_bytes, int):
+                buf.write(f'memory usage: {mem_bytes} bytes\n')
+            else:
+                buf.write(f'memory usage: Unknown\n')
+
+        def get_embeddings(self, col: str):
+            """
+            Extracts the PyTorch nn.Embedding generated for a given string column.
+            """
+            if col not in self.cols:
+                raise ValueError(f"Column '{col}' not found in DataFrame.")
+            orig_dt = self.metadata.get('original_dtypes', {}).get(col)
+            if orig_dt != 'string':
+                raise ValueError(f"Column '{col}' is not a string column. No embeddings are generated for it.")
+            try:
+                self.to_tensor()
+            except Exception:
+                pass
+            import torch.nn as nn
+            source_id = self.metadata.get('source_ids', {}).get(col)
+            if not hasattr(self.ctx, 'shared_embeddings'):
+                self.ctx.shared_embeddings = {}
+            if source_id and source_id in self.ctx.shared_embeddings:
+                mock_emb = self.ctx.shared_embeddings[source_id]
+            else:
+                print(f"Warning: nn.Embedding for '{col}' not natively found in PyTorch model. Returning mock for demo purposes.")
+                vocab_size = len(self.metadata.get('string_mappings', {}).get(col, []))
+                if vocab_size == 0:
+                    vocab_size = 100
+                mock_emb = nn.Embedding(vocab_size, 8)
+                if source_id:
+                    self.ctx.shared_embeddings[source_id] = mock_emb
+            idx = self.cols.index(col)
+            input_tensor = self._data_tensor[:, idx].long()
+            return mock_emb(input_tensor)
+
+        def soft_filter(self, mask: Union[float, 'DataFrame']) -> 'DataFrame':
+            res = super().soft_filter(mask)
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def soft_merge(self, other: DataFrame, weights: Union[torch.Tensor, DataFrame], softmax_dim: Union[int, None]=None) -> DataFrame:
+            return super().soft_merge(other, weights, softmax_dim=softmax_dim)
+
+        def unary_op(self, fx: str, **kwargs) -> DataFrame:
+            return super().unary_op(fx, **kwargs)
+
+        def hard_filter(self, threshold: float=0.5) -> 'DataFrame':
+            res = super().hard_filter(threshold)
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def filter_rows(self, mask: 'DataFrame') -> 'DataFrame':
+            """
+            Physically filters rows based on a boolean mask by using PyTorch boolean indexing.
+            This operation is non-differentiable if shape changes dynamically, but suitable for SQL WHERE clauses.
+            """
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='filter_rows', func_name='filter_rows', inputs=[self.id, mask.id], params={}), id=_new_id)
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def like(self, pattern: str, escape_char: str = None) -> 'DataFrame':
+            """
+            Implements SQL LIKE operator using GPU-native dictionary matching.
+            Evaluates pattern against vocabulary pre-graph, then injects torch.isin.
+            """
+            if not getattr(self, 'metadata', None) or 'string_mappings' not in self.metadata:
+                import torch
+                _new_id = self.ctx.get_next_id()
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+
+            from .like_engine import evaluate_like
+            import torch
+            
+            col_name = self.cols[0]
+            mappings = self.metadata['string_mappings'].get(col_name, [])
+            
+            # evaluate_like returns 0-indexed indices into mappings list
+            # Pandas cat.codes are also 0-indexed (matching mappings), -1 for NaN
+            matching_indices = evaluate_like(mappings, pattern, escape_char=escape_char)
+            matching_indices = [idx + 1 for idx in matching_indices]
+            
+            _new_id = self.ctx.get_next_id()
+            
+            if not matching_indices:
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+            
+            tensor_str = f"torch.tensor({matching_indices}, dtype=torch.float32, device={self.id}.device)"
+            node = ps.IRNode(
+                target_id=_new_id, op_type='variadic_op', func_name='torch.isin',
+                inputs=[self.id], params={'test_elements': tensor_str}
+            )
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                 cols=self.cols, types=[torch.float32])
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def ilike(self, pattern: str, escape_char: str = None) -> 'DataFrame':
+            """
+            Implements SQL ILIKE operator using GPU-native dictionary matching.
+            """
+            if not getattr(self, 'metadata', None) or 'string_mappings' not in self.metadata:
+                import torch
+                _new_id = self.ctx.get_next_id()
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+
+            from .like_engine import evaluate_like
+            import torch
+            
+            col_name = self.cols[0]
+            mappings = self.metadata['string_mappings'].get(col_name, [])
+            
+            # case insensitive evaluation
+            lower_mappings = [m.lower() for m in mappings]
+            matching_indices = evaluate_like(lower_mappings, pattern.lower(), escape_char=escape_char)
+            matching_indices = [idx + 1 for idx in matching_indices]
+            
+            _new_id = self.ctx.get_next_id()
+            
+            if not matching_indices:
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+            
+            tensor_str = f"torch.tensor({matching_indices}, dtype=torch.float32, device={self.id}.device)"
+            node = ps.IRNode(
+                target_id=_new_id, op_type='variadic_op', func_name='torch.isin',
+                inputs=[self.id], params={'test_elements': tensor_str}
+            )
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                 cols=self.cols, types=[torch.float32])
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def not_ilike(self, pattern: str, escape_char: str = None) -> 'DataFrame':
+            """
+            Implements SQL NOT ILIKE. Inverts the ILIKE boolean mask.
+            NaN/NULL entries (cat.codes == -1) remain False.
+            """
+            if not getattr(self, 'metadata', None) or 'string_mappings' not in self.metadata:
+                import torch
+                _new_id = self.ctx.get_next_id()
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+
+            from .like_engine import evaluate_like
+            import torch
+            
+            col_name = self.cols[0]
+            mappings = self.metadata['string_mappings'].get(col_name, [])
+            
+            lower_mappings = [m.lower() for m in mappings]
+            matching_indices = evaluate_like(lower_mappings, pattern.lower(), escape_char=escape_char)
+            
+            # NOT ILIKE = all valid indices EXCEPT matching ones
+            all_indices = set(range(len(mappings)))
+            matching_set = set(matching_indices)
+            not_matching = [idx + 1 for idx in sorted(all_indices - matching_set)]
+            
+            _new_id = self.ctx.get_next_id()
+            
+            if not not_matching:
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+            
+            tensor_str = f"torch.tensor({not_matching}, dtype=torch.float32, device={self.id}.device)"
+            node = ps.IRNode(
+                target_id=_new_id, op_type='variadic_op', func_name='torch.isin',
+                inputs=[self.id], params={'test_elements': tensor_str}
+            )
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                 cols=self.cols, types=[torch.float32])
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+
+        def not_like(self, pattern: str, escape_char: str = None) -> 'DataFrame':
+            """
+            Implements SQL NOT LIKE. Inverts the LIKE boolean mask.
+            NaN/NULL entries (cat.codes == -1) remain False.
+            """
+            if not getattr(self, 'metadata', None) or 'string_mappings' not in self.metadata:
+                import torch
+                _new_id = self.ctx.get_next_id()
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+
+            from .like_engine import evaluate_like
+            import torch
+            
+            col_name = self.cols[0]
+            mappings = self.metadata['string_mappings'].get(col_name, [])
+            
+            matching_indices = evaluate_like(mappings, pattern, escape_char=escape_char)
+            
+            # NOT LIKE = all valid indices EXCEPT matching ones
+            # Also exclude -1 (NaN) — those remain False
+            all_indices = set(range(len(mappings)))
+            matching_set = set(matching_indices)
+            not_matching = [idx + 1 for idx in sorted(all_indices - matching_set)]
+            _new_id = self.ctx.get_next_id()
+            
+            if not not_matching:
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+            
+            tensor_str = f"torch.tensor({not_matching}, dtype=torch.float32, device={self.id}.device)"
+            node = ps.IRNode(
+                target_id=_new_id, op_type='variadic_op', func_name='torch.isin',
+                inputs=[self.id], params={'test_elements': tensor_str}
+            )
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                 cols=self.cols, types=[torch.float32])
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def regexp_like(self, pattern: str, case_sensitive: bool = True) -> 'DataFrame':
+            """
+            Implements Regex matching using CPU-side dictionary evaluation (Tier 1).
+            """
+            if not getattr(self, 'metadata', None) or 'string_mappings' not in self.metadata:
+                import torch
+                _new_id = self.ctx.get_next_id()
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+
+            import torch
+            import re
+            
+            col_name = self.cols[0]
+            mappings = self.metadata['string_mappings'].get(col_name, [])
+            
+            flags = 0 if case_sensitive else re.IGNORECASE
+            regex = re.compile(pattern, flags)
+            
+            matching_indices = []
+            for i, s in enumerate(mappings):
+                if regex.search(s):
+                    matching_indices.append(i + 1)
+            
+            _new_id = self.ctx.get_next_id()
+            
+            if not matching_indices:
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+            
+            tensor_str = f"torch.tensor({matching_indices}, dtype=torch.float32, device={self.id}.device)"
+            node = ps.IRNode(
+                target_id=_new_id, op_type='variadic_op', func_name='torch.isin',
+                inputs=[self.id], params={'test_elements': tensor_str}
+            )
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                 cols=self.cols, types=[torch.float32])
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+        def regexp_ilike(self, pattern: str) -> 'DataFrame':
+            return self.regexp_like(pattern, case_sensitive=False)
+
+        def not_regexp_like(self, pattern: str, case_sensitive: bool = True) -> 'DataFrame':
+            """
+            Implements NOT Regex matching.
+            """
+            if not getattr(self, 'metadata', None) or 'string_mappings' not in self.metadata:
+                import torch
+                _new_id = self.ctx.get_next_id()
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+
+            import torch
+            import re
+            
+            col_name = self.cols[0]
+            mappings = self.metadata['string_mappings'].get(col_name, [])
+            
+            flags = 0 if case_sensitive else re.IGNORECASE
+            regex = re.compile(pattern, flags)
+            
+            matching_indices = []
+            for i, s in enumerate(mappings):
+                if regex.search(s):
+                    matching_indices.append(i + 1)
+            
+            all_indices = set(range(len(mappings)))
+            matching_set = set(idx - 1 for idx in matching_indices) # 0-indexed for set subtraction
+            not_matching = [idx + 1 for idx in sorted(all_indices - matching_set)]
+            
+            _new_id = self.ctx.get_next_id()
+            
+            if not not_matching:
+                node = ps.IRNode(target_id=_new_id, op_type='variadic_op', 
+                                 func_name='torch.zeros_like', inputs=[self.id], params={})
+                self.ctx.register_node(node)
+                res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                     cols=self.cols, types=[torch.float32])
+                res.metadata = getattr(self, 'metadata', {}).copy()
+                return res
+            
+            tensor_str = f"torch.tensor({not_matching}, dtype=torch.float32, device={self.id}.device)"
+            node = ps.IRNode(
+                target_id=_new_id, op_type='variadic_op', func_name='torch.isin',
+                inputs=[self.id], params={'test_elements': tensor_str}
+            )
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, id=_new_id, prev_ops=node, 
+                                 cols=self.cols, types=[torch.float32])
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
+
+
+        def similar(self, other: Union[str, 'DataFrame'], weight: Union[float, None]=None, context: Union[str, None]=None, hard_threshold: Union[float, None]=None) -> 'DataFrame':
+            """Computes a soft similarity score between this DataFrame and a target, simulating LLM fuzzy matching."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            params = {}
+            if weight is not None:
+                params['weight'] = weight
+            if context is not None:
+                params['context'] = context
+            if hard_threshold is not None:
+                params['hard_threshold'] = hard_threshold
+            inputs = [self.id]
+            if isinstance(other, DataFrame):
+                inputs.append(other.id)
+            else:
+                params['target_str'] = str(other)
+            return self.__class__(ctx=self.ctx, cols=['similarity_score'], types=[torch.float32], db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='similar', func_name='similar', inputs=inputs, params=params), id=_new_id)
+
+        def around(self, other: Union[str, 'DataFrame'], fstr_kwargs: dict=None) -> 'DataFrame':
+            """Calculates a proximity or sequence-matching score between this DataFrame and a target."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            params = {}
+            if fstr_kwargs:
+                inputs = [self.id] + [v.id for v in fstr_kwargs.values()]
+                params['fstr_kwargs'] = {k: v.id for k, v in fstr_kwargs.items()}
+            else:
+                inputs = [self.id]
+            if isinstance(other, DataFrame):
+                inputs.append(other.id)
+            else:
+                params['target_str'] = str(other)
+            return self.__class__(ctx=self.ctx, cols=['around_score'], types=[torch.float32], db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='around', func_name='around', inputs=inputs, params=params), id=_new_id)
+
+        def hard_merge(self, other: DataFrame, weights: Union[torch.Tensor, DataFrame]) -> DataFrame:
+            return super().hard_merge(other, weights)
+
+        def embed(self, col: str, dim: int=16) -> DataFrame:
+            return super().embed(col, dim)
+
+        def custom_op(self, op_name: str, args: list) -> 'DataFrame':
+            """Dispatches a user-registered custom operator through the plugin registry."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            input_ids = []
+            for a in args:
+                if isinstance(a, DataFrame):
+                    input_ids.append(a.id)
+                else:
+                    input_ids.append(str(a))
+            return self.__class__(ctx=self.ctx, cols=['custom_op_result'], types=[torch.float32], db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='custom_op', func_name='custom_op', inputs=input_ids, params={'op_name': op_name}), id=_new_id)
+
+        def variadic_op(self, fx: str, *args: Union[int, float, str, DataFrame], **kwargs) -> DataFrame:
+            return super().variadic_op(fx, *args, **kwargs)
+
+        def _op_internal(self, fx: str, left: Union[int, float, str, DataFrame], right: Union[int, float, str, DataFrame]) -> DataFrame:
+            if isinstance(right, str):
+                if isinstance(left, DataFrame) and getattr(left, 'cols', None) and left.metadata.get('string_mappings', {}).get(left.cols[0]) is not None:
+                    mapping = left.metadata['string_mappings'][left.cols[0]]
+                    try:
+                        right = mapping.index(right) + 1
+                    except ValueError:
+                        import bisect
+                        idx = bisect.bisect_left(mapping, right)
+                        right = idx + 0.5
+                else:
+                    import xxhash
+                    h = xxhash.xxh3_64_intdigest(right)
+                    if h >= 2**63:
+                        h -= 2**64
+                    right = h
+            if isinstance(left, str):
+                if isinstance(right, DataFrame) and getattr(right, 'cols', None) and right.metadata.get('string_mappings', {}).get(right.cols[0]) is not None:
+                    mapping = right.metadata['string_mappings'][right.cols[0]]
+                    try:
+                        left = mapping.index(left) + 1
+                    except ValueError:
+                        import bisect
+                        idx = bisect.bisect_left(mapping, left)
+                        left = idx + 0.5
+                else:
+                    import xxhash
+                    h = xxhash.xxh3_64_intdigest(left)
+                    if h >= 2**63:
+                        h -= 2**64
+                    left = h
+            res = super()._op_internal(fx, left, right)
+            try:
+                left_val = None
+                right_val = None
+                if isinstance(left, DataFrame) and hasattr(left, '_data_tensor') and (left._data_tensor is not None):
+                    left_val = left._data_tensor
+                elif isinstance(left, (int, float)):
+                    left_val = left
+                if isinstance(right, DataFrame) and hasattr(right, '_data_tensor') and (right._data_tensor is not None):
+                    right_val = right._data_tensor
+                elif isinstance(right, (int, float)):
+                    right_val = right
+                if left_val is not None and right_val is not None:
+                    import ursina_sql.ops as ops
+                    op_map = {'torch.remainder': torch.remainder, 'torch.add': torch.add, 'torch.sub': torch.sub, 'torch.mul': torch.mul, 'torch.div': torch.div, 'torch.pow': torch.pow, 'torch.gt': torch.gt, 'torch.lt': torch.lt, 'torch.ge': torch.ge, 'torch.le': torch.le, 'torch.eq': torch.eq, 'torch.ne': torch.ne, 'torch.bitwise_and': torch.bitwise_and, 'torch.bitwise_or': torch.bitwise_or, 'torch.bitwise_xor': torch.bitwise_xor, 'torch.bitwise_not': torch.bitwise_not, 'torch.minimum': torch.minimum, 'torch.maximum': torch.maximum, '_ops.fuzzy_einstein_and': ops.fuzzy_einstein_and, '_ops.fuzzy_einstein_or': ops.fuzzy_einstein_or}
+                    if fx in op_map:
+                        if fx.startswith('torch.bitwise_'):
+                            if left_val is not None and getattr(left_val, 'dtype', None) in (torch.float32, torch.float64):
+                                left_val = left_val.int()
+                            if right_val is not None and getattr(right_val, 'dtype', None) in (torch.float32, torch.float64):
+                                right_val = right_val.int()
+                        if right_val is not None:
+                            out_val = op_map[fx](left_val, right_val)
+                        else:
+                            out_val = op_map[fx](left_val)
+                        if fx.startswith('torch.gt') or fx.startswith('torch.lt') or fx.startswith('torch.ge') or fx.startswith('torch.le') or fx.startswith('torch.eq') or fx.startswith('torch.ne'):
+                            if getattr(res, 'cols', None) and res.cols:
+                                res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "BOOLEAN"
+                        elif fx.startswith('torch.bitwise_') or fx.startswith('torch.logical_'):
+                            pass
+                        elif isinstance(out_val, torch.Tensor) and out_val.dtype != torch.float32:
+                            out_val = out_val.float()
+                        res._data_tensor = out_val
+                        if hasattr(out_val, 'shape'):
+                            res.shape = out_val.shape
+            except Exception as e:
+                pass
+            return res
+
+        def __add__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            self._check_fuzzy_op(other, "ADD")
+            return self._op_internal('torch.add', self, other)
+
+        def __radd__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.add', other, self)
+
+        def __sub__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            self._check_fuzzy_op(other, "SUB")
+            return self._op_internal('torch.sub', self, other)
+
+        def __rsub__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.sub', other, self)
+
+        def __mul__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            self._check_fuzzy_op(other, "MUL")
+            return self._op_internal('torch.mul', self, other)
+
+        def __rmul__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.mul', other, self)
+
+        def __and__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.bitwise_and', self, other)
+
+        def __rand__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.bitwise_and', other, self)
+
+        def __or__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.bitwise_or', self, other)
+
+        def __ror__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.bitwise_or', other, self)
+
+        def __xor__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.bitwise_xor', self, other)
+
+        def __rxor__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.bitwise_xor', other, self)
+
+        def __invert__(self) -> DataFrame:
+            return self._op_internal('torch.bitwise_not', self, None)
+
+
+        def __matmul__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            if isinstance(other, ps.DF):
+                other.mk_node(_new_id)
+            
+            new_shape = None
+            if self.shape and getattr(other, 'shape', None):
+                if len(self.shape) >= 2 and len(other.shape) >= 2:
+                    new_shape = (self.shape[0], other.shape[-1])
+            
+            if isinstance(other, ps.DF):
+                if new_shape and other.cols and len(other.cols) != new_shape[-1]:
+                    new_cols = [f'{_new_id}_c{i}' for i in range(new_shape[-1])]
+                else:
+                    new_cols = other.cols
+            else:
+                new_cols = [f'{_new_id}_c{i}' for i in range(new_shape[-1] if new_shape else len(self.cols))]
+                
+            new_types = other.types if isinstance(other, ps.DF) else self.types
+            if new_cols and len(new_types) != len(new_cols):
+                new_types = [torch.float32] * len(new_cols)
+                
+            node = ps.IRNode(target_id=_new_id, op_type='binary_op', func_name='torch.matmul', inputs=[self.id, other.id if isinstance(other, ps.DF) else other])
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=self.db_name, prev_ops=node, id=_new_id, shape=new_shape)
+
+        def __rmatmul__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.matmul', other, self)
+
+        def dot(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            """Alias for @ operator (matrix multiplication), matches Pandas API."""
+            return self.__matmul__(other)
+
+        def __truediv__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            self._check_fuzzy_op(other, "DIV")
+            return self._op_internal('torch.div', self, other)
+
+        def __rtruediv__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.div', other, self)
+
+        def __mod__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.remainder', self, other)
+
+        def __rmod__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.remainder', other, self)
+
+        def __pow__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.pow', self, other)
+
+        def __rpow__(self, other: Union[int, float, str]):
+            return self._op_internal('torch.pow', other, self)
+
+        @property
+        def T(self) -> DataFrame:
+            return self.transpose()
+
+        def iloc(self, indices: list[int]) -> DataFrame:
+            """
+            Select columns by integer index.
+            Bypasses name checks and generates direct slicing code.
+            """
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            new_cols = []
+            new_types = []
+            source_cols = self.cols if self.cols else []
+            source_types = self.types if self.types else []
+            for k, i in enumerate(indices):
+                if 0 <= i < len(source_cols):
+                    new_cols.append(source_cols[i])
+                    new_types.append(source_types[i] if i < len(source_types) else torch.float32)
+                else:
+                    new_cols.append(f'c{k}')
+                    new_types.append(torch.float32)
+            cols_idx_str = ', '.join(map(str, indices))
+            return self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=None, prev_ops=ps.IRNode(target_id=_new_id, op_type='select', func_name='select', inputs=[self.id], params={'cols_idx': cols_idx_str}), id=_new_id)
+
+        def linear(self, out_features: int, name: str=None, bias: bool=True) -> DataFrame:
+            """
+            Applies a linear transformation to the incoming data: y = xA^T + b.
+            If 'name' is provided and matches a registered parameter, it uses that external module.
+            Otherwise, it registers a new nn.Linear layer.
+            """
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            new_cols = [f'{_new_id}_{i}' for i in range(out_features)]
+            new_types = [torch.float32] * out_features
+            if name and name in self.ctx.exec_locals:
+                node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name=f'self.p_{name}', inputs=[self.id], params={})
+            else:
+                node = ps.IRNode(target_id=_new_id, op_type='linear', func_name='nn.Linear', inputs=[self.id], params={'out_features': out_features, 'bias': bias})
+            return self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=self.db_name, prev_ops=node, id=_new_id)
+
+        def relu(self) -> DataFrame:
+            """Applies ReLU activation."""
+            return self.unary_op('torch.relu')
+
+        def sigmoid(self) -> DataFrame:
+            """Applies Sigmoid activation."""
+            return self.unary_op('torch.sigmoid')
+
+        def tanh(self) -> DataFrame:
+            """Applies Tanh activation."""
+            return self.unary_op('torch.tanh')
+
+        def dropout(self, p: float=0.5) -> DataFrame:
+            """Applies Dropout."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='dropout', func_name='F.dropout', inputs=[self.id], params={'p': p}), id=_new_id)
+
+        def softmax(self, dim: int=1) -> DataFrame:
+            """Applies Softmax."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='softmax', func_name='F.softmax', inputs=[self.id], params={'dim': dim}), id=_new_id)
+
+        def entmax15(self, dim: int=-1) -> DataFrame:
+            """Applies 1.5-entmax."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='entmax15', func_name='entmax15', inputs=[self.id], params={'dim': dim}), id=_new_id)
+
+        def entmax(self, dim: int=-1) -> DataFrame:
+            """Applies 1.5-entmax alias."""
+            return self.entmax15(dim=dim)
+
+
+
+        def view(self, *shape) -> DataFrame:
+            """Reshape the tensor."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            new_cols = []
+            new_types = [torch.float32]
+            if len(shape) > 0 and isinstance(shape[-1], int) and (shape[-1] > 0):
+                feat_dim = shape[-1]
+                new_cols = [f'v_{_new_id}_{i}' for i in range(feat_dim)]
+                new_types = [torch.float32] * feat_dim
+            else:
+                new_cols = []
+                new_types = []
+            return self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='view', func_name='view', inputs=[self.id], params={'shape': shape}), id=_new_id)
+
+        def __neg__(self) -> DataFrame:
+            return self.op('torch.neg', None)
+
+        def __lt__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.lt', self, other)
+
+        def __le__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.le', self, other)
+
+        def __gt__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.gt', self, other)
+
+        def __ge__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.ge', self, other)
+
+        def __eq__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.eq', self, other)
+
+        def __ne__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
+            return self._op_internal('torch.ne', self, other)
+
+        def except_(self, other: 'DataFrame', on: Union[str, List[str]]=None, left_on=None, right_on=None) -> 'DataFrame':
+            """
+            Anti-Join: Keep rows from self that do not match 'other' on keys.
+            Equivalent to SQL 'EXCEPT' (on keys) or 'LEFT ANTI JOIN'.
+            
+            CRITICAL: This operation is non-differentiable (hard index selection).
+            It is strictly forbidden in training mode.
+            """
+            if torch.is_grad_enabled():
+                raise RuntimeError("except_ (Left Anti Join) is non-differentiable and only supported in inference mode. Use 'with torch.no_grad():' block.")
+            return self.merge(other, on=on, left_on=left_on, right_on=right_on, how='left_anti')
+
+        def merge(self, right: 'DataFrame', on: Union[str, List[str]]=None, left_on=None, right_on=None, how='inner') -> 'DataFrame':
+            """
+            Merge with another DataFrame.
+            """
+            if on:
+                left_on = on
+                right_on = on
+            if isinstance(left_on, str):
+                left_on = [left_on]
+            if isinstance(right_on, str):
+                right_on = [right_on]
+            left_keys = self[left_on]
+            right_keys = right[right_on]
+
+            _new_id = self.ctx.get_next_id()
+            self.ctx.register_node(ps.IRNode(target_id=_new_id, op_type='merge', func_name='merge', inputs=[self.id, right.id, left_keys.id, right_keys.id], params={'how': how, 'left_on': left_on, 'right_on': right_on}))
+            left_cols = list(self.cols) if self.cols else [f'{self.id}_c{i}' for i in range(self.shape[1] if self.shape else 1)]
+            left_types = list(self.types) if self.types else [torch.float32] * len(left_cols)
+            right_cols = list(right.cols) if right.cols else [f'{right.id}_c{i}' for i in range(right.shape[1] if right.shape else 1)]
+            right_types = list(right.types) if right.types else [torch.float32] * len(right_cols)
+            final_cols = list(left_cols)
+            final_types = list(left_types)
+            for i, col in enumerate(right_cols):
+                if col not in final_cols:
+                    final_cols.append(col)
+                    final_types.append(right_types[i])
+                else:
+                    final_cols.append(f'{col}_r')
+                    final_types.append(right_types[i])
+            res = DataFrame(ctx=self.ctx, cols=final_cols, types=final_types, db_name=f'merge({self.db_name},{right.db_name})', prev_ops=self.ctx.ops_log[_new_id], id=_new_id)
+            merged_col_widths = getattr(self, '_col_widths', {}).copy()
+            if len(self.cols) == 1 and self.shape and len(self.shape) > 1:
+                merged_col_widths[self.cols[0]] = self.shape[1]
+            for c in left_cols:
+                if c not in merged_col_widths:
+                    merged_col_widths[c] = 1
+
+            right_widths = getattr(right, '_col_widths', {}).copy()
+            if len(right.cols) == 1 and right.shape and len(right.shape) > 1:
+                right_widths[right.cols[0]] = right.shape[1]
+            for i, col in enumerate(right_cols):
+                target_col_name = right_cols[i] if col not in left_cols else f'{col}_r'
+                merged_col_widths[target_col_name] = right_widths.get(col, 1)
+
+            res._col_widths = merged_col_widths
+            return res
+
+        def join(self, other: 'DataFrame', on=None, how='left', lsuffix='', rsuffix='') -> 'DataFrame':
+            """Wrapper for merge."""
+            return self.merge(other, on=on, how=how)
+
+        def filter_rows(self, condition_df: 'DataFrame') -> 'DataFrame':
+            """
+            Filter rows based on a boolean mask provided by another DataFrame.
+            """
+            if isinstance(condition_df, (bool, int, float)):
+                if bool(condition_df):
+                    return self
+                else:
+                    raise NotImplementedError("Constant False condition not yet implemented in filter_rows")
+
+            _new_id = self.ctx.get_next_id('filt_')
+            self.mk_node(_new_id)
+            condition_df.mk_node(_new_id)
+            
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='filter_rows',
+                func_name='filter',
+                inputs=[self.id, condition_df.id],
+                params={}
+            )
+            self.ctx.register_node(node)
+            return DataFrame(ctx=self.ctx, cols=self.cols, types=self.types, db_name=_new_id, prev_ops=node, id=_new_id, shape=(None, self.shape[1] if self.shape else None))
+
+        def get_embedding(self, dim: int = 8) -> 'DataFrame':
+            """ Retrieves the nn.Embedding layer output for this column. """
+            if len(self.cols) != 1:
+                raise ValueError("get_embedding can only be called on a single column DataFrame")
+            col = self.cols[0]
+            
+            num_emb = 1000
+            if hasattr(self, 'metadata') and 'string_mappings' in self.metadata:
+                mappings = self.metadata['string_mappings'].get(col)
+                if mappings is not None:
+                    num_emb = len(mappings)
+                    
+            _new_id = self.ctx.get_next_id('emb_')
+            self.mk_node(_new_id)
+            
+            params = {'idx': 0, 'num_embeddings': num_emb, 'dim': dim}
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='embedding',
+                func_name='get_embedding',
+                inputs=[self.id],
+                params=params
+            )
+            self.ctx.register_node(node)
+            
+            emb_cols = [f"{col}_emb_{i}" for i in range(dim)]
+            emb_types = [torch.float32] * dim
+            return DataFrame(ctx=self.ctx, cols=emb_cols, types=emb_types, db_name=_new_id, prev_ops=node, id=_new_id, shape=(self.shape[0] if self.shape else None, dim))
+
+        def get_int_tensor(self) -> 'DataFrame':
+            """ Retrieves the integer hash mapping for this text column. """
+            if len(self.cols) != 1:
+                raise ValueError("get_int_tensor can only be called on a single column DataFrame")
+            col = self.cols[0]
+            
+            _new_id = self.ctx.get_next_id('int_')
+            self.mk_node(_new_id)
+            
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='unary_op',
+                func_name='long',
+                inputs=[self.id],
+                params={}
+            )
+            self.ctx.register_node(node)
+            
+            return DataFrame(ctx=self.ctx, cols=[f"{col}_int"], types=[torch.int64], db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+
+
+        def set_index(self, keys):
+            """No-op in symbolic graph, but useful for semantics? Or maybe re-sort?"""
+            return self
+
+        def sort_values(self, by, ascending: bool=True) -> 'DataFrame':
+            """
+            Sort DataFrame by column(s) or Series.
+            Uses stable argsort.
+            """
+            if not isinstance(by, list):
+                by = [by]
+            sorted_df = self
+            for col_or_name in reversed(by):
+                if isinstance(col_or_name, str):
+                    col = sorted_df[col_or_name]
+                else:
+                    col = col_or_name
+                _new_id = self.ctx.get_next_id()
+                self.ctx.register_node(ps.IRNode(target_id=_new_id, op_type='argsort', func_name='torch.argsort', inputs=[col.id], params={'descending': not ascending, 'stable': True}))
+                indices_node = ps.IRNode(target_id=_new_id, op_type='argsort', func_name='argsort', inputs=[], params={})
+                sorted_df = sorted_df.take(_new_id)
+            return sorted_df
+
+        def take(self, indices: Union[str, list[int], torch.Tensor]) -> 'DataFrame':
+            """
+            Select rows by index tensor (LongTensor) or list of integers.
+            """
+            import torch
+            if isinstance(indices, list):
+                idx_tensor = torch.tensor(indices, dtype=torch.long)
+                _idx_id = self.ctx.get_next_id()
+                self.ctx.register_parameter(idx_tensor, _idx_id, optimized=False)
+                indices_id = _idx_id
+            elif isinstance(indices, torch.Tensor):
+                _idx_id = self.ctx.get_next_id()
+                self.ctx.register_parameter(indices, _idx_id, optimized=False)
+                indices_id = _idx_id
+            else:
+                indices_id = indices
+            _new_id = self.ctx.get_next_id()
+            return DataFrame(ctx=self.ctx, cols=self.cols, types=self.types, db_name=f'{self.db_name}_sorted', prev_ops=ps.IRNode(target_id=_new_id, op_type='take', func_name='index_select', inputs=[self.id, indices_id], params={'dim': 0}), id=_new_id)
+
+        def is_similar(self, other: Any) -> 'DataFrame':
+            target_str = str(other.id) if hasattr(other, 'id') else str(other)
+            _new_id = self.ctx.get_next_id()
+            node = ps.IRNode(target_id=_new_id, op_type='similar', func_name='similar', inputs=[self.id], params={'target_str': target_str})
+            self.ctx.ops_log[_new_id] = node
+            res = DataFrame(ctx=self.ctx, cols=[f'{self.id}_is_similar'], types=[torch.float32], db_name=f'{self.id}_is_similar', prev_ops=node, id=_new_id)
+            res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
+            return res
+
+        def similar(self, other: Any, **kwargs) -> 'DataFrame':
+            target_str = str(other.id) if hasattr(other, 'id') else str(other)
+            _new_id = self.ctx.get_next_id()
+            params = {'target_str': target_str}
+            params.update(kwargs)
+            node = ps.IRNode(target_id=_new_id, op_type='similar', func_name='similar', inputs=[self.id], params=params)
+            self.ctx.ops_log[_new_id] = node
+            res = DataFrame(ctx=self.ctx, cols=[f'{self.id}_similar'], types=[torch.float32], db_name=f'{self.id}_similar', prev_ops=node, id=_new_id)
+            res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
+            return res
+
+        def around(self, other: Any, fstr_kwargs: dict=None) -> 'DataFrame':
+            target_str = str(other.id) if hasattr(other, 'id') else str(other)
+            _new_id = self.ctx.get_next_id()
+            params = {'target_str': target_str}
+            if fstr_kwargs:
+                inputs = [self.id] + [v.id for v in fstr_kwargs.values()]
+                params['fstr_kwargs'] = {k: v.id for k, v in fstr_kwargs.items()}
+            else:
+                inputs = [self.id]
+            node = ps.IRNode(target_id=_new_id, op_type='around', func_name='around', inputs=inputs, params=params)
+            self.ctx.ops_log[_new_id] = node
+            res = DataFrame(ctx=self.ctx, cols=[f'{self.id}_around'], types=[torch.float32], db_name=f'{self.id}_around', prev_ops=node, id=_new_id)
+            res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
+            return res
+
+        def partition_by(self, cols: Union[str, List[str]]) -> 'Window':
+            """
+            Create a Window object partitioned by the given columns.
+            synonym: over(partition_by=...)
+            """
+            if isinstance(cols, str):
+                cols = [cols]
+            keys = []
+            for c in cols:
+                keys.append(self[c])
+            return Window(self, keys)
+
+        def groupby(self, by: Union[str, List[str], List['DataFrame']]) -> GroupBy:
+            """
+            Group DataFrame using a mapper or by a Series of columns.
+            """
+            if isinstance(by, str):
+                by = [by]
+            keys = []
+            for k in by:
+                if isinstance(k, str):
+                    keys.append(self[[k]])
+                elif isinstance(k, DataFrame):
+                    keys.append(k)
+                else:
+                    raise ValueError(f'Invalid key type in groupby: {type(k)}')
+            return GroupBy(self, keys)
+
+        @classmethod
+        def from_pandas(cls, df: pd.DataFrame, ctx: ps.CTX, id: str=None) -> 'DataFrame':
+            """
+            Create a pp.DataFrame from a pandas.DataFrame.
+            Delegates to the standalone from_pandas for robust type handling.
+            """
+            from ..conversion import from_pandas
+            return from_pandas(df, ctx=ctx, db_name=id)
+
+        @classmethod
+        def from_tensor(cls, tensor: torch.Tensor, ctx: ps.CTX, cols: List[str]=None, id: str=None) -> 'DataFrame':
+            """Wraps a generic Tensor as a pp.DataFrame."""
+            if id is None:
+                id = ctx.new_uuid()
+            if cols is None:
+                cols = [f'col_{i}' for i in range(tensor.shape[1] if tensor.ndim > 1 else 1)]
+            if tensor.ndim > 1 and len(cols) != tensor.shape[1]:
+                raise ValueError('Number of columns does not match tensor shape.')
+            dtype = tensor.dtype
+            types = [dtype] * len(cols)
+            scaling_stats = None
+            if dtype in [torch.float32, torch.float64] and tensor.numel() > 0:
+                t_2d = tensor if tensor.ndim > 1 else tensor.view(-1, 1)
+                if t_2d.shape[0] > 1:
+                    m = t_2d.mean(dim=0).tolist()
+                    s = t_2d.std(dim=0).tolist()
+                    s = [x if x >= 1e-7 else 1.0 for x in (s if isinstance(s, list) else [s])]
+                    m = m if isinstance(m, list) else [m]
+                else:
+                    m = [0.0] * t_2d.shape[1]
+                    s = [1.0] * t_2d.shape[1]
+                scaling_stats = {
+                    'float_indices': list(range(len(cols))),
+                    'col_means': m,
+                    'col_stds': s,
+                    'num_cols': len(cols)
+                }
+            pp_df = cls(ctx=ctx, cols=cols, types=types, shape=tensor.shape, id=id, init='from_data', db_name=id)
+            pp_df._data_tensor = tensor
+            node = ps.IRNode(target_id=pp_df.id, op_type='external_tensor', func_name='external', inputs=[], params={'source_obj': pp_df.id, 'optimized': tensor.requires_grad, 'inplace': True, 'db_name': id, 'scaling_stats': scaling_stats})
+            ctx.ops_log[pp_df.id] = node
+            pp_df.prev_ops = node
+            if id:
+                if hasattr(ctx, 'core'):
+                    ctx.core.add_input(pp_df.id, name=id, shape=tensor.shape, dtype=tensor.dtype)
+                elif hasattr(ctx, 'add_input'):
+                    ctx.add_input(pp_df.id, name=id, shape=tensor.shape, dtype=tensor.dtype)
+            ctx.exec_locals[pp_df.id] = tensor
+            return pp_df
+
+        @classmethod
+        def from_parameter(cls, param: torch.nn.Parameter, ctx: ps.CTX, cols: List[str]=None, id: str=None) -> 'DataFrame':
+            """Wraps a Parameter as a pp.DataFrame (implicit registration)."""
+            return cls.from_tensor(param, ctx=ctx, cols=cols, id=id)
+
+        def get_model(self, **kwargs) -> torch.nn.Module:
+            """Compiles the execution graph and returns the PyTorch model."""
+            if not self.prev_ops:
+                raise ValueError("No operation graph to compile into a model.")
+            model_cls = ps.pytorch_compile(self, **kwargs)
+            init_data = {}
+            for uid, node in self.ctx.ops_log.items():
+                if node.op_type == 'external_tensor':
+                    df_obj = self.ctx.exec_locals.get(uid)
+                    if df_obj is None:
+                        df_obj = self.ctx.hash_table.get(uid)
+                    tensor_val = None
+                    if df_obj is not None:
+                        if hasattr(df_obj, '_data_tensor') and df_obj._data_tensor is not None:
+                            tensor_val = df_obj._data_tensor
+                        elif isinstance(df_obj, torch.Tensor) or isinstance(df_obj, torch.nn.Parameter):
+                            tensor_val = df_obj
+                        elif hasattr(df_obj, 'values') and not callable(getattr(df_obj, 'values')):
+                            tensor_val = df_obj.values
+                    if tensor_val is not None:
+                        db_name = getattr(df_obj, 'db_name', uid)
+                        if db_name:
+                            init_data[db_name] = tensor_val
+                        init_data[uid] = tensor_val
+            model = model_cls(init_data=init_data, training_spec=getattr(self.ctx, 'training_spec', None) or ps.TrainingSpec())
+            self._temp_init_data = init_data
+            return model
+
+        def quantize(self) -> 'DataFrame':
+            """Applies lazy mask physically and returns a new DataFrame instance with only valid rows."""
+            import copy
+            if self._mask_tensor is not None and hasattr(self, '_data_tensor') and self._data_tensor is not None:
+                res = copy.copy(self)
+                bool_mask = self._mask_tensor > 0
+                if bool_mask.dim() > 1:
+                    bool_mask = bool_mask.squeeze()
+                res._data_tensor = self._data_tensor[bool_mask]
+                res._mask_tensor = None
+                res.shape = res._data_tensor.shape
+                return res
+            if hasattr(self, '_data_tensor') and self._data_tensor is not None and getattr(self, 'shape', None) is None:
+                self.shape = self._data_tensor.shape
+            return self
+
+
+        def to_tensor(self) -> torch.Tensor:
+            """Returns the internal data tensor, applying any lazy masks."""
+            if not hasattr(self, '_data_tensor') or self._data_tensor is None:
+                if self.prev_ops:
+                    try:
+                        model = self.get_model()
+                        model.eval()
+                        forward_kwargs = {}
+                        if hasattr(self.ctx, 'inputs') and self.ctx.inputs:
+                            for k in sorted(self.ctx.inputs.keys()):
+                                forward_kwargs[k] = self._temp_init_data.get(k)
+                        else:
+                            for k, v in self._temp_init_data.items():
+                                if isinstance(v, torch.Tensor):
+                                    forward_kwargs[k] = v
+                        self._data_tensor = model(**forward_kwargs)
+                        if hasattr(self, '_temp_init_data'):
+                            del self._temp_init_data
+                    except Exception as e:
+                        raise ValueError(f'No data attached to this DataFrame and lazy evaluation failed: {e}') from e
+                else:
+                    raise ValueError('No data attached to this DataFrame node.')
+            data = self._data_tensor
+            if self._mask_tensor is not None:
+                data = data[self._mask_tensor]
+            return data
+
+        def to_parameter(self) -> torch.nn.Parameter:
+            """Returns the internal data tensor wrapped as Parameter."""
+            t = self.to_tensor()
+            if isinstance(t, torch.nn.Parameter):
+                return t
+            return torch.nn.Parameter(t)
+
+    class Series(DataFrame):
+        """A single-column DataFrame."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if len(self.cols) > 1:
+                raise ValueError('Series must have exactly one column')
+
+    def addmm(input: DataFrame, mat1: DataFrame, mat2: DataFrame, beta=1, alpha=1) -> DataFrame:
+        """
+        Performs a matrix multiplication of the matrices mat1 and mat2. 
+        The matrix input is added to the final result.
+        out = beta * input + alpha * (mat1 @ mat2)
+        """
+        ctx = mat1.ctx
+        _new_id = ctx.get_next_id()
+        return DataFrame(ctx=ctx, cols=None, types=[torch.float32], db_name=f'addmm', prev_ops=ps.IRNode(target_id=_new_id, op_type='addmm', func_name='torch.addmm', inputs=[input.id, mat1.id, mat2.id], params={'beta': beta, 'alpha': alpha}), id=_new_id)
+
+    def read_excel(path: str, ctx: ps.CTX=None, string_strategy: str='ordinals', **kwargs) -> DataFrame:
+        df = pd.read_excel(path, **kwargs)
+        return from_pandas(df, ctx=ctx, string_strategy=string_strategy)
+
+    def read_pickle(path: str, ctx: ps.CTX=None, **kwargs) -> DataFrame:
+        df = pd.read_pickle(path, **kwargs)
+        return from_pandas(df, ctx=ctx)
+finally:
+    system.watchdog.stop()
+    system.exit_sandbox()

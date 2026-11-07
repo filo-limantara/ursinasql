@@ -1,0 +1,69 @@
+# HMAC-SHA256: e479516450462e9ec27d5c3d1d8d8fb31e490c920f397aee5604d32733821337
+from solidthon.runtime import TransactionManager
+from solidthon.system import system
+open = system.vfs.open_proxy
+
+class SolidthonLoopLimitExceeded(Exception):
+    pass
+system.watchdog.start(60.0, 50.0)
+system.enter_sandbox()
+try:
+    '\n    ursinas_core.ir\n    ~~~~~~~~~~~~~~~\n    Framework-agnostic Intermediate Representation primitives.\n    Solidified for strict memory protection.\n    '
+    from typing import List, Any, Optional
+    import inspect
+    from solidthon.core import solid
+    from .protocols import ISchema, IRNodeProtocol
+
+    @solid
+    class Schema(ISchema):
+        """Describes the logical shape of a DataFrame node."""
+
+        @classmethod
+        def _invariants(cls) -> bool:
+            return True
+
+        @classmethod
+        def __solid_init__(cls, columns: Any=(), types: Any=(), shape: Any=None):
+            obj = object.__new__(cls)
+            obj.columns = list(columns)
+            obj.types = list(types)
+            obj.shape = shape
+            return obj
+
+    @solid
+    class IRNode(IRNodeProtocol):
+        """A single operation in the SSA graph.
+        Solidified to prevent AST manipulation after generation.
+        """
+
+        @classmethod
+        def _invariants(cls) -> bool:
+            return True
+
+        @classmethod
+        def __solid_init__(cls, target_id: str, op_type: str, func_name: str, inputs: Any=(), params: Any=None):
+            obj = object.__new__(cls)
+            obj.target_id = target_id
+            obj.op_type = op_type
+            obj.func_name = func_name
+            obj.inputs = list(inputs)
+            obj.params = params if params is not None else {}
+            obj.metadata = {}
+            _source_context = None
+            _SKIP_PATTERNS = ('ursina_torch.ssa.py', 'ursina_torch', 'ursinas_core', '<string>', 'importlib')
+            stack = inspect.stack()
+            for frame_info in stack:
+                filename = frame_info.filename
+                if any((pat in filename for pat in _SKIP_PATTERNS)):
+                    continue
+                line = frame_info.code_context[0].strip() if frame_info.code_context else 'Unknown'
+                _source_context = line
+                break
+            obj.source_context = _source_context
+            return obj
+
+        def __repr__(self) -> str:
+            return f'IRNode(id={self.target_id!r}, op={self.op_type!r}, fn={self.func_name!r}, inputs={self.inputs!r})'
+finally:
+    system.watchdog.stop()
+    system.exit_sandbox()
