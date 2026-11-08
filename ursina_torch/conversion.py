@@ -568,7 +568,13 @@ try:
             if not isinstance(input_df, DataFrame):
                 raise ValueError(f"Module {self.name} expected DataFrame input, got {type(input_df)}")
                 
-            op_type = self.module_cls.lower() if self.module_cls.lower() in ['linear', 'embedding'] else 'external_module'
+            cls_lower = self.module_cls.lower()
+            if cls_lower in ['linear', 'embedding']:
+                op_type = cls_lower
+            elif cls_lower in ['monotonictensor', 'monotonic_tensor', 'monotonic']:
+                op_type = 'monotonic_tensor'
+            else:
+                op_type = 'external_module'
             
             params = self.kwargs.copy()
             params['args'] = self.args
@@ -578,7 +584,7 @@ try:
             if self.init_df:
                 params['source_obj'] = self.init_df
                 
-            if op_type == 'linear':
+            if op_type in ['linear', 'monotonic_tensor']:
                 if len(self.args) > 0: params['in_features'] = self.args[0]
                 if len(self.args) > 1: params['out_features'] = self.args[1]
                 

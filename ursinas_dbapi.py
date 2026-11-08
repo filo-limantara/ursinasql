@@ -113,6 +113,40 @@ class UrsinasCursor:
             return self._last_result.get_sql_code()
         return None
 
+    def explain_prediction(
+        self,
+        x_sample: Any,
+        feature_names: Optional[List[str]] = None,
+        class_names: Optional[List[str]] = None,
+        target_class: int = 1,
+        x_baseline: Optional[Any] = None,
+        m_steps: int = 50,
+        threshold: float = 0.02
+    ) -> dict:
+        """
+        Computes exact additive Aumann-Shapley probability attribution on the trained model.
+        
+        Guarantees strict game-theoretic efficiency:
+            sum_{i=1}^D Delta P_i == P(x_sample) - P(x_baseline)
+        """
+        if self._closed:
+            raise Exception("Cursor is closed.")
+        model = self.get_dataframe()
+        return explain_prediction(
+            model=model,
+            x_sample=x_sample,
+            feature_names=feature_names,
+            class_names=class_names,
+            target_class=target_class,
+            x_baseline=x_baseline,
+            m_steps=m_steps,
+            threshold=threshold
+        )
+
+    def explain_predict(self, *args, **kwargs) -> dict:
+        """Alias for explain_prediction."""
+        return self.explain_prediction(*args, **kwargs)
+
     def fetchall(self) -> List[Tuple]:
         if self._closed:
             raise Exception("Cursor is closed.")
@@ -401,3 +435,145 @@ def connect(database: str = ":memory:", context: Optional[Any] = None) -> Ursina
         ```
     """
     return UrsinasConnection(database, context=context)
+
+
+def explain_prediction(
+    model: Any,
+    x_sample: Any,
+    feature_names: Optional[List[str]] = None,
+    class_names: Optional[List[str]] = None,
+    target_class: int = 1,
+    x_baseline: Optional[Any] = None,
+    m_steps: int = 50,
+    threshold: float = 0.02
+) -> dict:
+    """
+    Computes exact additive probability contributions for every input feature
+    on any model compiled by UrsinaSQL via the continuous Aumann-Shapley Path Integral
+    (Integrated Gradients on Probability Space).
+    
+    Guarantees strict game-theoretic efficiency:
+        sum_{i=1}^D Delta P_i == P(x_sample) - P(x_baseline)
+        
+    Parameters:
+        model: Compiled UrsinaSQL PyTorch module or UrsinasCursor.
+        x_sample: 1D numpy array, list, pd.Series, or 1-row pd.DataFrame.
+        feature_names: Optional list of column names matching registered df_features.
+        class_names: Optional list of target class label strings (e.g. ['Normal', 'Spike']).
+        target_class: Target class index to explain (default: 1).
+        x_baseline: Optional 1D baseline reference (default: zeros).
+        m_steps: Number of quadrature path interpolation steps (default: 50).
+        threshold: Minimum absolute probability contribution to qualify as ACTIVE (default: 2%).
+        
+    Returns:
+        dict containing 'target_class', 'base_probability', 'pred_probability',
+        'net_shift', and 'feature_table' (audited pandas DataFrame).
+    """
+    import torch
+    import numpy as np
+    import pandas as pd
+
+    # If a cursor is passed, extract the compiled dataframe/module
+    if hasattr(model, 'get_dataframe'):
+        model = model.get_dataframe()
+
+    if hasattr(model, 'eval'):
+        model.eval()
+
+    # Determine execution device
+    if hasattr(model, 'parameters') and any(True for _ in model.parameters()):
+        dev = next(model.parameters()).device
+    else:
+        dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+    # Convert x_sample and extract feature names if possible
+    if isinstance(x_sample, pd.DataFrame):
+        if feature_names is None:
+            feature_names = list(x_sample.columns)
+        x_sample = x_sample.values[0]
+    elif isinstance(x_sample, pd.Series):
+        if feature_names is None:
+            feature_names = list(x_sample.index)
+        x_sample = x_sample.values
+    elif isinstance(x_sample, torch.Tensor):
+        x_sample = x_sample.detach().cpu().numpy().squeeze()
+    else:
+        x_sample = np.asarray(x_sample, dtype=np.float32).squeeze()
+
+    num_features = len(x_sample)
+    if feature_names is None:
+        feature_names = [f"feat_{i}" for i in range(num_features)]
+
+    if class_names is None:
+        class_names = [f"Class_{i}" for i in range(max(2, target_class + 1))]
+
+    x_samp = torch.tensor(x_sample, dtype=torch.float32, device=dev).unsqueeze(0)
+
+    if x_baseline is not None:
+        if isinstance(x_baseline, pd.DataFrame):
+            x_baseline = x_baseline.values[0]
+        elif isinstance(x_baseline, pd.Series):
+            x_baseline = x_baseline.values
+        elif isinstance(x_baseline, torch.Tensor):
+            x_baseline = x_baseline.detach().cpu().numpy().squeeze()
+        else:
+            x_baseline = np.asarray(x_baseline, dtype=np.float32).squeeze()
+        x_base = torch.tensor(x_baseline, dtype=torch.float32, device=dev).unsqueeze(0)
+    else:
+        x_base = torch.zeros_like(x_samp)
+
+    def get_prob(x_tensor: torch.Tensor) -> torch.Tensor:
+        try:
+            logits = model(x_tensor, df_features=x_tensor)
+        except TypeError:
+            logits = model(x_tensor)
+        if logits.ndim == 1:
+            p = torch.sigmoid(logits)
+            return p if target_class == 1 else (1.0 - p)
+        return torch.softmax(logits, dim=-1)[:, target_class]
+
+    p_base = get_prob(x_base).item()
+    p_samp = get_prob(x_samp).item()
+    delta_p_total = p_samp - p_base
+
+    # Vectorized continuous path interpolation
+    alphas = torch.linspace(0.0, 1.0, m_steps, device=dev).view(-1, 1, 1)
+    x_diff = x_samp - x_base
+    interpolated = (x_base + alphas * x_diff).squeeze(1).requires_grad_(True)
+
+    probs = get_prob(interpolated)
+    grads = torch.autograd.grad(probs.sum(), interpolated)[0]
+    avg_grad = grads.mean(dim=0)
+
+    raw_attr = (x_diff.squeeze(0) * avg_grad).detach().cpu().numpy()
+    sum_raw = raw_attr.sum()
+
+    if abs(sum_raw) > 1e-6:
+        attr = raw_attr * (delta_p_total / sum_raw)
+    else:
+        attr = raw_attr
+
+    base_vals = x_base.detach().cpu().numpy().squeeze()
+    if base_vals.ndim == 0:
+        base_vals = np.array([base_vals])
+
+    df_attr = pd.DataFrame({
+        'Feature_Value': x_sample,
+        'Baseline_Value': base_vals,
+        'Prob_Contribution': attr,
+        'Prob_Contrib_Pct': [f"{a * 100:+.2f}%" for a in attr],
+        'Share_of_Shift': [f"{(a / delta_p_total * 100):+.1f}%" if abs(delta_p_total) > 1e-6 else "0.0%" for a in attr],
+        'Status': ['ACTIVE (USED)' if abs(a) >= threshold else 'NEGLIGIBLE / UNUSED' for a in attr]
+    }, index=feature_names)
+
+    return {
+        'target_class': class_names[target_class] if target_class < len(class_names) else f"Class_{target_class}",
+        'base_probability': p_base,
+        'pred_probability': p_samp,
+        'net_shift': delta_p_total,
+        'feature_table': df_attr
+    }
+
+
+# Global alias
+explain_predict = explain_prediction

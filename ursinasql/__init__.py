@@ -14,7 +14,13 @@ This module provides the primary public API entry points:
 from typing import Any, Optional
 
 import ursinas_dbapi as dbapi
-from ursinas_dbapi import connect, UrsinasConnection, UrsinasCursor
+from ursinas_dbapi import (
+    connect,
+    UrsinasConnection,
+    UrsinasCursor,
+    explain_prediction,
+    explain_predict,
+)
 from ursina_sql.ursinasqlv2 import UrsinaSQL, ppsqldfx, connect as memdb_connect
 from ursina_sql.transpiler import SQLGlotPPTranspiler
 
@@ -30,6 +36,8 @@ __all__ = [
     "connect",
     "UrsinasConnection",
     "UrsinasCursor",
+    "explain_prediction",
+    "explain_predict",
     "UrsinaSQL",
     "ppsqldfx",
     "SQLGlotPPTranspiler",

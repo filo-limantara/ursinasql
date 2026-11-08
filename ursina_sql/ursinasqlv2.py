@@ -447,7 +447,7 @@ class UrsinaSQL(Dialect):
         # Custom keywords that should NOT be consumed as table aliases
         _URSINA_RESERVED = {
             "AROUND", "CHUNK", "BOTTOM", "CONTEXT", "DOT", "EQUIVALENT", "HARD", "IMPLIES",
-            "INPLACE", "LANGUAGE", "MATCH", "MODEL", "OPTIMIZED", "PARAMETER", "PARAMETERS",
+            "INPLACE", "LANGUAGE", "MATCH", "MODEL", "OPTIMIZED", "PARAMETER", "PARAMETERS", "MONOTONIC", "MONOTONICTENSOR", "MONOTONIC_TENSOR",
             "SIMILAR", "SIZE", "TOP", "TRESHOLD", "WEIGHT", "XOR", "FUZZY", "SETS", "SET", "BINDING", "LEARNABLE"
         }
 
@@ -1233,7 +1233,7 @@ class UrsinaSQL(Dialect):
             
             if not type_expr and self._curr and self._curr.token_type == TokenType.VAR:
                 # Fallback: if _parse_primary failed (why?), try to parse as function or identifier
-                if self._curr.text.upper() in ["TENSOR", "MYTENSOR", "LINEAR", "MODULE"]: 
+                if self._curr.text.upper() in ["TENSOR", "MYTENSOR", "LINEAR", "MODULE", "MONOTONICTENSOR", "MONOTONIC_TENSOR", "MONOTONIC"]: 
                      type_expr = self._parse_function() or self._parse_id_var()
                 else:
                      type_expr = self._parse_id_var()

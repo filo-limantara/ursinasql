@@ -53,6 +53,7 @@ try:
     from .fuzzification import *
     from .defuzzification import *
     from .normalizers import *
+    from .monotonic import *
 
     # ── Inversion of Control Auto-Registration Hook ─────────────
     try:

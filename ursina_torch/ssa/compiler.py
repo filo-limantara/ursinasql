@@ -49,11 +49,12 @@ try:
         inheritance_str = ', '.join(mixins) + ', nn.Module' if mixins else 'nn.Module'
         ops_log = df.ctx.ops_log
         is_regression = False
-        for node_id, ir_node in ops_log.items():
-            func_lower = str(getattr(ir_node, 'func_name', '')).lower()
-            if any(k in func_lower for k in ['mse_loss', 'smooth_l1_loss', 'l1_loss', 'torch.nn.functional.mse_loss', 'torch.nn.functional.l1_loss', 'torch.nn.functional.smooth_l1_loss']) or func_lower in ['mse', 'smooth_l1', 'l1']:
-                is_regression = True
-                break
+        if not (classtype and 'classifier' in str(classtype).lower()):
+            for node_id, ir_node in ops_log.items():
+                func_lower = str(getattr(ir_node, 'func_name', '')).lower()
+                if any(k in func_lower for k in ['mse_loss', 'smooth_l1_loss', 'l1_loss', 'torch.nn.functional.mse_loss', 'torch.nn.functional.l1_loss', 'torch.nn.functional.smooth_l1_loss']) or func_lower in ['mse', 'smooth_l1', 'l1']:
+                    is_regression = True
+                    break
         explicit_auto_scale = kwargs.get('auto_scale', None)
         should_auto_scale = is_regression if explicit_auto_scale is None else explicit_auto_scale
         use_counts = {}
@@ -74,7 +75,7 @@ try:
             if not node_ir:
                 return False
             count = use_counts.get(uid, 0)
-            if node_ir.op_type in ['parameter', 'external_tensor', 'external_module', 'linear', 'embedding']:
+            if node_ir.op_type in ['parameter', 'external_tensor', 'external_module', 'linear', 'embedding', 'monotonic_tensor']:
                 return False
             return count == 1
         forward_args = sorted(list(set(input_map.values())))
@@ -118,6 +119,25 @@ try:
                     if in_features <= 1 and hasattr(input_obj, 'cols') and input_obj.cols:
                         in_features = len(input_obj.cols)
                 lin_layers.append(f"        self.add_module('lin_{target_name}', nn.Linear({in_features}, {out_features}, bias={bias}))")
+            elif ir.op_type == 'monotonic_tensor':
+                target_name = df.ctx.id_to_uuid.get(ir.target_id, ir.target_id) if uuid_varname else ir.target_id
+                out_features = ir.params.get('out_features')
+                num_basis = ir.params.get('num_basis', 8)
+                steps = ir.params.get('steps', 50)
+                input_id = ir.inputs[0]
+                input_obj = df.ctx.hash_table.get(input_id)
+                in_features = ir.params.get('in_features')
+                if in_features is None:
+                    in_features = 1
+                    if hasattr(input_obj, 'resolve_schema'):
+                        schema = input_obj.resolve_schema()
+                        if schema and schema.shape and (schema.shape[-1] > 0):
+                            in_features = schema.shape[-1]
+                        elif schema and schema.columns:
+                            in_features = len(schema.columns)
+                    if in_features <= 1 and hasattr(input_obj, 'cols') and input_obj.cols:
+                        in_features = len(input_obj.cols)
+                lin_layers.append(f"        self.add_module('mono_{target_name}', pp.MonotonicTensor({in_features}, {out_features}, num_basis={num_basis}, steps={steps}))")
             elif ir.op_type == 'parameter':
                 target_name = df.ctx.id_to_uuid.get(ir.target_id, ir.target_id) if uuid_varname else ir.target_id
                 shape = ir.params.get('shape', (1,))
@@ -636,6 +656,9 @@ try:
             elif ir.op_type == 'linear':
                 layer_name = get_name(ir.target_id)
                 return f'{comment}{target} = self.lin_{layer_name}({inputs[0]})'
+            elif ir.op_type == 'monotonic_tensor':
+                layer_name = get_name(ir.target_id)
+                return f'{comment}{target} = self.mono_{layer_name}({inputs[0]})'
             elif ir.op_type == 'dropout':
                 p = ir.params.get('p', 0.5)
                 return f'{comment}{target} = F.dropout({inputs[0]}, p={p}, training=self.training)'

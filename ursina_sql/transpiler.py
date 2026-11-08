@@ -16,7 +16,7 @@ _SYMBOLIC_FUNCS = {
     'L1NORM', 'L2NORM', 'MINMAXNORM', 'LXNORM', 'WTAVER',
     'XAVIER', 'KAIMING', 'ZEROS', 'ONES', 'RANDN',
     'LINEAR', 'CONV2D', 'MAXPOOL2D', 'DROPOUT', 'BATCHNORM1D', 'BATCHNORM2D',
-    'MODULE', 'TENSOR', 'PARAMETER',
+    'MODULE', 'TENSOR', 'PARAMETER', 'MONOTONIC', 'MONOTONICTENSOR', 'MONOTONIC_TENSOR',
     'MSE', 'MEAN_SQUARED_ERROR', 'BCE', 'BINARY_CROSS_ENTROPY', 'BINARY_CROSS_ENTROPY_WITH_LOGITS', 'FEATURES'
 }
 
@@ -383,7 +383,13 @@ class SQLGlotPPTranspiler:
                 self.lines.append(f"actual_loss_id = _loss_cte_0.id")
             
             optimizer_args_str = self._config_params.get('optimizer_args', '{}')
-            self.lines.append(f"{spec_var} = ps.TrainingSpec(lr={lr}, epochs={epochs}, optimizer={optimizer}, optimizer_args={optimizer_args_str}, batch_size={batch_size}, loss_var_name=actual_loss_id, use_fabric={use_fabric})")
+            compile_model_val = self._config_params.get('compile_model', None)
+            if compile_model_val is not None:
+                compile_model = False if str(compile_model_val).lower() in ('false', '0', "'false'", '"false"') else True
+                compile_model_arg = f", compile_model={compile_model}"
+            else:
+                compile_model_arg = ""
+            self.lines.append(f"{spec_var} = ps.TrainingSpec(lr={lr}, epochs={epochs}, optimizer={optimizer}, optimizer_args={optimizer_args_str}, batch_size={batch_size}, loss_var_name=actual_loss_id, use_fabric={use_fabric}{compile_model_arg})")
             auto_scale_val = self._config_params.get('auto_scale', None)
             if auto_scale_val is not None:
                 auto_scale = False if str(auto_scale_val).lower() in ('false', '0', "'false'", '"false"') else True

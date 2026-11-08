@@ -122,8 +122,8 @@ def pytest_sessionfinish(session, exitstatus):
     Hook that is called after whole test run finishes.
     Automatically update sql_grammar_coverage.md when tests finish.
     """
-    # Do not execute heavy cleanup or documentation generation during test discovery
-    if getattr(session.config.option, 'collectonly', False):
+    # Do not execute heavy cleanup or documentation generation during test discovery or when skipped
+    if getattr(session.config.option, 'collectonly', False) or os.environ.get('SKIP_GEN_GRAMMAR_ASSETS', '0') == '1':
         return
 
     # Compact the JSONL file to remove stale data from deleted/re-run tests

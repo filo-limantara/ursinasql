@@ -42,10 +42,11 @@ fuzzy_sets_with_clause : kword_fuzzy kword_sets "(" fuzzy_set_decl ("," fuzzy_se
 fuzzy_set_decl : var_name kword_as generic_expr
 parameter_with_clause : kword_parameters var_name kword_as "(" parameter_decl ("," parameter_decl)* ")"
 parameter_decl : [kword_optimized] (kword_in kword_place)? parameter_type_decl var_name ("=" var_name)?
-parameter_type_decl : tensor_decl | module_decl | linear_decl
+parameter_type_decl : tensor_decl | module_decl | linear_decl | monotonic_tensor_decl
 tensor_decl : kword_tensor "(" (generic_expr | kwarg) ("," (generic_expr | kwarg))* ")"
 module_decl : kword_module "(" (generic_expr | kwarg) ("," (generic_expr | kwarg))* ")"
 linear_decl : kword_linear "(" (generic_expr | kwarg) ("," (generic_expr | kwarg))* ")"
+monotonic_tensor_decl : (kword_monotonic_tensor | (kword_monotonic kword_tensor)) "(" (generic_expr | kwarg) ("," (generic_expr | kwarg))* ")"
 kwarg.50 : var_name "=" generic_expr
 
 with_clause : table_name with_expr
@@ -667,6 +668,8 @@ kword_rules : "RULES" | "rules"
 kword_sets : "SETS" | "sets"
 kword_module : "MODULE" | "module" | "Module"
 kword_linear : "LINEAR" | "linear" | "Linear"
+kword_monotonic : "MONOTONIC" | "monotonic" | "Monotonic"
+kword_monotonic_tensor : "MONOTONICTENSOR" | "monotonictensor" | "MonotonicTensor" | "MONOTONIC_TENSOR" | "monotonic_tensor" | "Monotonic_Tensor"
 kword_dot : "DOT" | "dot" | "Dot"
 kword_match : "MATCH" | "match" | "Match"
 

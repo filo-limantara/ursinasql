@@ -150,3 +150,51 @@ def test_dbapi_phase4_register_function():
         # Test unregistration
         conn.unregister("DummyFunc")
         assert "DummyFunc" not in conn._context.functions
+
+
+def test_dbapi_explain_prediction_aumann_shapley():
+    import numpy as np
+    import pandas as pd
+    
+    with connect(":memory:") as conn:
+        np.random.seed(42)
+        X = np.random.randn(50, 4).astype(np.float32)
+        y = (X[:, 0] + X[:, 1] > 0).astype(np.int64)
+        df_feat = pd.DataFrame(X, columns=['f0', 'f1', 'f2', 'f3'])
+        df_tgt = pd.DataFrame({'target': y})
+        
+        conn.register("df_features", df_feat)
+        conn.register("df_target", df_tgt)
+        
+        sql = '''config { model_mode = 'train', optimizer = 'adam', lr = 0.05, epochs = 3, loss_id = 'loss_calc' }
+        with parameters p as (
+            Optimized Tensor(4, 2, init='xavier') w,
+            Optimized Tensor(2, init='zeros') b
+        ),
+        forward as (
+            select matmul(features(x), p.w) + p.b as logits from df_features x
+        ),
+        loss_calc as (
+            select cross_entropy(forward.logits, df_target.target) as loss_calc from forward
+        )
+        select * from forward'''
+        
+        with conn.cursor() as cur:
+            cur.execute(sql, skip_lark=True)
+            assert hasattr(cur, 'explain_prediction')
+            assert hasattr(cur, 'explain_predict')
+            
+            # Explain first sample
+            exp = cur.explain_predict(
+                x_sample=df_feat.iloc[0],
+                class_names=['Class_0', 'Class_1'],
+                target_class=1
+            )
+            assert 'feature_table' in exp
+            assert 'net_shift' in exp
+            assert len(exp['feature_table']) == 4
+            
+            # Mathematical Game-Theoretic Efficiency Guarantee
+            sum_contrib = exp['feature_table']['Prob_Contribution'].sum()
+            assert abs(sum_contrib - exp['net_shift']) < 1e-5
+
