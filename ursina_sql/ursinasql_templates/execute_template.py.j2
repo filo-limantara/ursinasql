@@ -92,15 +92,23 @@ def execute_script(param_dict):
             target_table = get_table(target_table)
 
         method = getattr(target_table, func_name, None)
+        if method is None:
+            method = getattr(target_table, func_name.lower(), None) or getattr(target_table, func_name.upper(), None)
+
         if method is not None and getattr(method, '_is_relational_tensor', False):
             res = method(*extra_args, **kwargs)
-        elif hasattr(param_dict.get('_sql_ctx'), 'functions') and func_name in param_dict['_sql_ctx'].functions:
-            fn = param_dict['_sql_ctx'].functions[func_name]
+        elif hasattr(param_dict.get('_sql_ctx'), 'functions') and any(k in param_dict['_sql_ctx'].functions for k in (func_name, func_name.lower(), func_name.upper())):
+            fn_key = next(k for k in (func_name, func_name.lower(), func_name.upper()) if k in param_dict['_sql_ctx'].functions)
+            fn = param_dict['_sql_ctx'].functions[fn_key]
             res = fn(target_table, *extra_args, **kwargs)
         elif method is not None and callable(method):
             res = method(*extra_args, **kwargs)
-        elif func_name in param_dict and callable(param_dict[func_name]):
-            res = param_dict[func_name](target_table, *extra_args, **kwargs)
+        elif any(k in param_dict for k in (func_name, func_name.lower(), func_name.upper())):
+            fn_key = next(k for k in (func_name, func_name.lower(), func_name.upper()) if k in param_dict)
+            if callable(param_dict[fn_key]):
+                res = param_dict[fn_key](target_table, *extra_args, **kwargs)
+            else:
+                raise AttributeError(f"Table '{target_table}' has no relational tensor method '{func_name}'")
         else:
             raise AttributeError(f"Table '{target_table}' has no relational tensor method '{func_name}'")
 
@@ -145,23 +153,135 @@ def execute_script(param_dict):
              
         return res
 
+    def _df_width_hint(t):
+        cw = getattr(t, '_col_widths', None)
+        cols = getattr(t, 'cols', None)
+        if cw and cols:
+            return sum(int(cw.get(c, 1)) for c in cols)
+        sh = getattr(t, 'shape', None)
+        if sh is not None and len(sh) >= 2 and sh[-1] is not None:
+            return int(sh[-1])
+        return len(cols) if cols else 1
+
     def symbolic_cat(tensors, dim=1):
         import torch
         if any(isinstance(t, (pp.DataFrame, ps.DF)) for t in tensors):
              ctx = None
              cols = []
-             for t in tensors:
+             col_widths = {}
+             rows = None
+             total_w = 0
+             for idx, t in enumerate(tensors):
                  if isinstance(t, (pp.DataFrame, ps.DF)):
                      ctx = t.ctx
-                     if t.cols: cols.extend(t.cols)
-                     else: cols.append('unknown') 
+                     t_sh = getattr(t, 'shape', None)
+                     if rows is None and t_sh is not None and len(t_sh) >= 1 and isinstance(t_sh[0], int) and t_sh[0] > 1:
+                         rows = t_sh[0]
+                     t_cw = getattr(t, '_col_widths', None) or {}
+                     if t.cols:
+                         for c in t.cols:
+                             cols.append(c)
+                             w_c = int(t_cw.get(c, 1)) if c in t_cw else (_df_width_hint(t) if len(t.cols) == 1 else 1)
+                             col_widths[c] = w_c
+                             total_w += w_c
+                     else:
+                         cols.append('unknown')
+                         col_widths['unknown'] = 1
+                         total_w += 1
                  else:
-                     cols.append('tensor')
+                     c_name = f'tensor_{idx}'
+                     cols.append(c_name)
+                     w_c = int(t.shape[-1]) if (getattr(t, 'shape', None) is not None and len(t.shape) >= 2 and t.shape[-1] is not None) else 1
+                     col_widths[c_name] = w_c
+                     total_w += w_c
              op_id = ctx.get_next_id('cat_')
              node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='my_vector_stack', inputs=[t.id if hasattr(t, 'id') else t for t in tensors], params={})
              ctx.ops_log[op_id] = node
-             return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=cols, types=[torch.float32] * len(cols))
-        return torch.cat(tensors, dim=dim)
+             out_shape = (rows, total_w) if rows is not None else None
+             res_df = pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=cols, types=[torch.float32] * len(cols), shape=out_shape)
+             res_df._col_widths = col_widths
+             return res_df
+        norm_tensors = []
+        for t in tensors:
+            if t is None:
+                norm_tensors.append(torch.tensor([[float('nan')]], dtype=torch.float32))
+            elif isinstance(t, (int, float)) and not isinstance(t, bool):
+                norm_tensors.append(torch.tensor([[float(t)]], dtype=torch.float32))
+            elif isinstance(t, torch.Tensor):
+                if t.ndim == 0:
+                    norm_tensors.append(t.view(1, 1))
+                elif t.ndim == 1:
+                    norm_tensors.append(t.unsqueeze(1))
+                else:
+                    norm_tensors.append(t)
+            else:
+                norm_tensors.append(torch.tensor([[float('nan')]], dtype=torch.float32))
+        return torch.cat(norm_tensors, dim=dim)
+
+    def build_select_df(data_dict, ctx_obj):
+        import torch
+
+        def has_live_df_or_tensor(obj):
+            if isinstance(obj, (pp.DataFrame, ps.DF, torch.Tensor)):
+                return True
+            if isinstance(obj, dict):
+                return any(has_live_df_or_tensor(sub) for sub in obj.values())
+            if isinstance(obj, (list, tuple)):
+                return any(has_live_df_or_tensor(sub) for sub in obj)
+            return False
+
+        vals = list(data_dict.values())
+        needs_norm = any(
+            v is None
+            or isinstance(v, (str, bytes, torch.Tensor))
+            or (isinstance(v, dict) and not has_live_df_or_tensor(v))
+            for v in vals
+        )
+        if not needs_norm:
+            return DataFrame(data=data_dict, ctx=ctx_obj)
+        n_rows = 1
+        for v in vals:
+            if isinstance(v, (pp.DataFrame, ps.DF)):
+                sh = getattr(v, 'shape', None)
+                if sh is not None and len(sh) >= 1 and isinstance(sh[0], int) and sh[0] > n_rows:
+                    n_rows = sh[0]
+            elif isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) > n_rows:
+                n_rows = int(v.shape[0])
+        clean_dict = {}
+        extra_str_maps = {}
+        extra_discrete_lits = {}
+        for col_name, v in data_dict.items():
+            if v is None:
+                t = torch.full((n_rows, 1), float('nan'), dtype=torch.float32)
+                clean_dict[col_name] = DataFrame(data={'const': t}, ctx=ctx_obj)
+            elif isinstance(v, (str, bytes)):
+                s_val = v.decode('utf-8', errors='replace') if isinstance(v, bytes) else v
+                t = torch.ones((n_rows, 1), dtype=torch.float32)
+                clean_dict[col_name] = DataFrame(data={'const': t}, ctx=ctx_obj)
+                extra_str_maps[col_name] = [s_val]
+            elif isinstance(v, dict) and not has_live_df_or_tensor(v):
+                t = torch.full((n_rows, 1), float('nan'), dtype=torch.float32)
+                clean_dict[col_name] = DataFrame(data={'const': t}, ctx=ctx_obj)
+                extra_discrete_lits[col_name] = v
+            elif isinstance(v, torch.Tensor) and not v.requires_grad and v.ndim == 2 and int(v.shape[0]) == 1 and int(v.shape[1]) > 1 and bool(torch.isnan(v).all().item()):
+                t = torch.full((n_rows, 1), float('nan'), dtype=torch.float32)
+                clean_dict[col_name] = DataFrame(data={'const': t}, ctx=ctx_obj)
+                extra_discrete_lits[col_name] = [None] * int(v.shape[1])
+            elif isinstance(v, torch.Tensor) and not v.requires_grad and v.ndim == 2 and int(v.shape[0]) == 1 and n_rows > 1:
+                exp_t = v.expand(n_rows, int(v.shape[1])).clone()
+                clean_dict[col_name] = DataFrame(data={'const': exp_t}, ctx=ctx_obj)
+            else:
+                clean_dict[col_name] = v
+        res_df = DataFrame(data=clean_dict, ctx=ctx_obj)
+        if extra_str_maps:
+            if not hasattr(res_df, 'metadata') or res_df.metadata is None:
+                res_df.metadata = {}
+            res_df.metadata.setdefault('string_mappings', {}).update(extra_str_maps)
+        if extra_discrete_lits:
+            if not hasattr(res_df, 'metadata') or res_df.metadata is None:
+                res_df.metadata = {}
+            res_df.metadata.setdefault('discrete_literals', {}).update(extra_discrete_lits)
+        return res_df
         
     def my_concat(*args): return pp.DataFrame()
     def my_vector_stack(*args):
@@ -188,126 +308,277 @@ def execute_script(param_dict):
         return F.relu(x)
     def symbolic_sigmoid(x):
         if hasattr(x, 'sigmoid'): return x.sigmoid()
-        import torch.nn.functional as F
-        return F.sigmoid(x)
+        return torch.sigmoid(x if torch.is_tensor(x) else torch.tensor(float(x), dtype=torch.float32))
     def symbolic_tanh(x):
+        if hasattr(x, '_data_tensor') and x._data_tensor is not None:
+            return torch.tanh(x._data_tensor)
         if hasattr(x, 'tanh'): return x.tanh()
-        import torch.nn.functional as F
-        return F.tanh(x)
-    def symbolic_softmax(x, temperature=1.0):
-        is_sym = hasattr(x, '__class__') and ('DataFrame' in x.__class__.__name__ or 'DF' in x.__class__.__name__ or 'Series' in x.__class__.__name__)
-        if is_sym:
-             ctx = getattr(x, 'ctx', None)
-             in_id = getattr(x, 'id', x)
-             op_id = ctx.get_next_id('softmax_')
-             node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='_norm.softmax', inputs=[in_id], params={'temperature': temperature})
-             ctx.ops_log[op_id] = node
-             return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=[f'{c}_softmax' for c in x.cols] if hasattr(x, 'cols') and x.cols else ['softmax'], types=[torch.float32]*(len(x.cols) if hasattr(x, 'cols') and x.cols else 1))
-        def _get_val(t):
-             if hasattr(t, '_data_tensor'): return t._data_tensor
-             if hasattr(t, 'values'): 
-                  v = t.values
-                  if hasattr(v, 'ndim'): return v
-                  return torch.tensor(v, dtype=torch.float32)
-             return t
+        return torch.tanh(x if torch.is_tensor(x) else torch.tensor(float(x), dtype=torch.float32))
+    def symbolic_stop_grad(x):
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return x.stop_grad()
+        if torch.is_tensor(x):
+            import ursina_torch.autograd_ops as _ag_ops
+            return _ag_ops.stop_grad(x)
+        return x
+    def symbolic_grad_reverse(x, alpha=1.0):
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return x.grad_reverse(alpha)
+        if torch.is_tensor(x):
+            import ursina_torch.autograd_ops as _ag_ops
+            a_val = alpha._data_tensor if (hasattr(alpha, '_data_tensor') and alpha._data_tensor is not None) else alpha
+            return _ag_ops.grad_reverse(x, a_val)
+        return x
+    def symbolic_grad(y, x):
+        import ursina_torch.autograd_ops as _ag_ops
+        x_is_df = isinstance(x, (pp.DataFrame, ps.DF))
+        y_is_df = isinstance(y, (pp.DataFrame, ps.DF))
+        x_has_data = hasattr(x, '_data_tensor') and x._data_tensor is not None
+        y_has_data = hasattr(y, '_data_tensor') and y._data_tensor is not None
+        if x_is_df and y_is_df:
+            if x_has_data and y_has_data and getattr(y, 'prev_ops', None) is None and getattr(x, 'prev_ops', None) is None:
+                return _ag_ops.compute_grad(y._data_tensor, x._data_tensor)
+            return y.autograd(x)
+        if x_is_df and not y_is_df:
+            if torch.is_tensor(y):
+                xt = x._data_tensor if x_has_data else x
+                return _ag_ops.compute_grad(y, xt)
+            return x * 0.0
+        yt = y._data_tensor if y_has_data else y
+        xt = x._data_tensor if x_has_data else x
+        return _ag_ops.compute_grad(yt, xt)
+
+    def _to_linalg_tensor(val):
+        if hasattr(val, '_data_tensor') and val._data_tensor is not None:
+            return val._data_tensor
+        if hasattr(val, 'values') and not callable(getattr(val, 'values', None)):
+            v = val.values
+            return v if torch.is_tensor(v) else torch.as_tensor(v, dtype=torch.float32)
+        return val
+
+    def _is_sym_df(val):
+        return isinstance(val, (pp.DataFrame, ps.DF))
+
+    def symbolic_pinv(a, rcond=None):
+        if _is_sym_df(a):
+            return a.pinv(rcond=rcond)
+        import ursina_torch.linalg_ops as _la_ops
+        rc = _to_linalg_tensor(rcond) if rcond is not None else None
+        return _la_ops.pinv(_to_linalg_tensor(a), rcond=rc)
+
+    def symbolic_solve(a, b, jitter=0.0):
+        if _is_sym_df(a):
+            return a.solve(b, jitter=jitter)
+        import ursina_torch.linalg_ops as _la_ops
+        if _is_sym_df(b):
+            raise TypeError("SOLVE(A, B) expects A to be a symbolic DataFrame when B is symbolic")
+        return _la_ops.solve(_to_linalg_tensor(a), _to_linalg_tensor(b), jitter=_to_linalg_tensor(jitter))
+
+    def symbolic_cholesky(a, jitter=1e-6):
+        if _is_sym_df(a):
+            return a.cholesky(jitter=jitter)
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.cholesky(_to_linalg_tensor(a), jitter=_to_linalg_tensor(jitter))
+
+    def symbolic_eigh(a, jitter=0.0):
+        if _is_sym_df(a):
+            return a.eigh(jitter=jitter)
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.eigh_packed(_to_linalg_tensor(a), jitter=_to_linalg_tensor(jitter))
+
+    def symbolic_eigh_vals(a, jitter=0.0):
+        if _is_sym_df(a):
+            return a.eigh_vals(jitter=jitter)
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.eigh_vals(_to_linalg_tensor(a), jitter=_to_linalg_tensor(jitter))
+
+    def symbolic_eigh_vecs(a, jitter=0.0):
+        if _is_sym_df(a):
+            return a.eigh_vecs(jitter=jitter)
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.eigh_vecs(_to_linalg_tensor(a), jitter=_to_linalg_tensor(jitter))
+
+    def symbolic_logdet(a, jitter=0.0):
+        if _is_sym_df(a):
+            return a.logdet(jitter=jitter)
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.logdet(_to_linalg_tensor(a), jitter=_to_linalg_tensor(jitter))
+
+    def symbolic_det(a):
+        if _is_sym_df(a):
+            return a.det()
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.det(_to_linalg_tensor(a))
+
+    def symbolic_transpose(a):
+        if _is_sym_df(a):
+            return a.matrix_transpose()
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.transpose(_to_linalg_tensor(a))
+
+    def symbolic_trace(a):
+        if _is_sym_df(a):
+            return a.trace()
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.trace(_to_linalg_tensor(a))
+
+    def symbolic_diag(a):
+        if _is_sym_df(a):
+            return a.diag()
+        import ursina_torch.linalg_ops as _la_ops
+        return _la_ops.diag(_to_linalg_tensor(a))
+
+    def symbolic_eye(n):
+        return pp.eye(n, ctx=ctx)
+    def _sym_extract_tensor(t):
+        if hasattr(t, '_data_tensor'): return t._data_tensor
+        if hasattr(t, 'values'):
+            v = t.values
+            if hasattr(v, 'ndim'): return v
+            return torch.tensor(v, dtype=torch.float32)
+        return t
+
+    def _unit_col_widths(col_list):
+        cw = {}
+        for c in col_list:
+            cw[c] = 1
+        return cw
+
+    def _symbolic_norm_df(x, prefix, func_name, params, suffix):
+        ctx = getattr(x, 'ctx', None)
+        in_id = getattr(x, 'id', x)
+        op_id = ctx.get_next_id(prefix)
+        node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name=func_name, inputs=[in_id], params=params)
+        ctx.ops_log[op_id] = node
+        in_cols = x.cols if hasattr(x, 'cols') and x.cols else None
+        out_cols = [f'{c}_{suffix}' for c in in_cols] if in_cols else [suffix]
+        res_df = pp.DataFrame(
+            ctx=ctx, id=op_id, prev_ops=node, cols=out_cols,
+            types=[torch.float32] * len(out_cols), shape=getattr(x, 'shape', None)
+        )
+        in_cw = getattr(x, '_col_widths', None)
+        if in_cols and in_cw:
+            cw = {}
+            for c in in_cols:
+                cw[f'{c}_{suffix}'] = int(in_cw.get(c, 1))
+            res_df._col_widths = cw
+        elif in_cols and len(in_cols) == 1:
+            res_df._col_widths = {out_cols[0]: _df_width_hint(x)}
+        return res_df
+
+    def symbolic_entmax15(x, dim=-1):
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return x.entmax15(dim=dim)
         import ursina_torch.normalizers as _norm
-        return _norm.softmax(_get_val(x), temperature=temperature)
+        t = x if torch.is_tensor(x) else torch.as_tensor(x, dtype=torch.float32)
+        return _norm.entmax15(t, dim=dim)
+
+    def symbolic_entmax_elastic(x, coeff=1.5, is_theta=None, dim=-1, n_iter=20):
+        eff_is_theta = isinstance(coeff, (pp.DataFrame, ps.DF, torch.Tensor)) if is_theta is None else bool(is_theta)
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return x.entmax_elastic(coeff, is_theta=eff_is_theta, dim=dim, n_iter=n_iter)
+        import ursina_torch.normalizers as _norm
+        t = x if torch.is_tensor(x) else torch.as_tensor(x, dtype=torch.float32)
+        return _norm.entmax_elastic(t, coeff, is_theta=eff_is_theta, dim=dim, n_iter=n_iter)
+
+    def symbolic_minimum(a, b):
+        if isinstance(a, (pp.DataFrame, ps.DF)):
+            return a._op_internal("torch.minimum", a, b)
+        if isinstance(b, (pp.DataFrame, ps.DF)):
+            return b._op_internal("torch.minimum", b, a)
+        if torch.is_tensor(a) or torch.is_tensor(b):
+            ta = a if torch.is_tensor(a) else torch.as_tensor(a, dtype=b.dtype, device=b.device)
+            tb = b if torch.is_tensor(b) else torch.as_tensor(b, dtype=a.dtype, device=a.device)
+            return torch.minimum(ta, tb)
+        return min(a, b)
+
+    def symbolic_maximum(a, b):
+        if isinstance(a, (pp.DataFrame, ps.DF)):
+            return a._op_internal("torch.maximum", a, b)
+        if isinstance(b, (pp.DataFrame, ps.DF)):
+            return b._op_internal("torch.maximum", b, a)
+        if torch.is_tensor(a) or torch.is_tensor(b):
+            ta = a if torch.is_tensor(a) else torch.as_tensor(a, dtype=b.dtype, device=b.device)
+            tb = b if torch.is_tensor(b) else torch.as_tensor(b, dtype=a.dtype, device=a.device)
+            return torch.maximum(ta, tb)
+        return max(a, b)
+
+    def symbolic_soft_if(gate_or_margin, true_val, false_val=0.0, is_margin=False, tau=1.0):
+        if isinstance(gate_or_margin, (pp.DataFrame, ps.DF)):
+            return gate_or_margin.soft_if(true_val, false_val=false_val, is_margin=is_margin, tau=tau)
+        has_df_t = isinstance(true_val, (pp.DataFrame, ps.DF))
+        has_df_f = isinstance(false_val, (pp.DataFrame, ps.DF))
+        if has_df_t or has_df_f:
+            if is_margin:
+                g_val = float(torch.sigmoid(torch.tensor(float(gate_or_margin) / max(float(tau), 1e-6))))
+            else:
+                g_val = float(gate_or_margin)
+            if has_df_t and has_df_f:
+                return (true_val * g_val) + (false_val * (1.0 - g_val))
+            if has_df_t:
+                return (true_val * g_val) + (float(false_val) * (1.0 - g_val))
+            return (false_val * (1.0 - g_val)) + (float(true_val) * g_val)
+        return pp.soft_if_tensors(gate_or_margin, true_val, false_val, is_margin=is_margin, tau=tau)
+
+    def symbolic_soft_case(cond_scores, branch_values, norm='entmax15', alpha=None, is_theta=None, n_iter=20):
+        eff_is_theta = isinstance(alpha, (pp.DataFrame, ps.DF, torch.Tensor)) if is_theta is None else bool(is_theta)
+        host = None
+        for item in list(cond_scores) + list(branch_values) + ([alpha] if alpha is not None else []):
+            if isinstance(item, (pp.DataFrame, ps.DF)):
+                host = item
+                break
+        if host is not None:
+            return host.soft_case(cond_scores, branch_values, norm=norm, alpha=alpha, is_theta=eff_is_theta, n_iter=n_iter)
+        return pp.soft_case_tensors(cond_scores, branch_values, norm=norm, alpha=alpha, is_theta=eff_is_theta, n_iter=n_iter)
+
+    def symbolic_softmax(x, temperature=1.0):
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return _symbolic_norm_df(x, 'softmax_', '_norm.softmax', {'temperature': temperature}, 'softmax')
+        import ursina_torch.normalizers as _norm
+        return _norm.softmax(_sym_extract_tensor(x), temperature=temperature)
 
     def symbolic_l1norm(x):
-        is_sym = hasattr(x, '__class__') and ('DataFrame' in x.__class__.__name__ or 'DF' in x.__class__.__name__ or 'Series' in x.__class__.__name__)
-        if is_sym:
-             ctx = getattr(x, 'ctx', None)
-             in_id = getattr(x, 'id', x)
-             op_id = ctx.get_next_id('l1norm_')
-             node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='_norm.l1norm', inputs=[in_id], params={})
-             ctx.ops_log[op_id] = node
-             return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=[f'{c}_l1norm' for c in x.cols] if hasattr(x, 'cols') and x.cols else ['l1norm'], types=[torch.float32]*(len(x.cols) if hasattr(x, 'cols') and x.cols else 1))
-        def _get_val(t):
-             if hasattr(t, '_data_tensor'): return t._data_tensor
-             if hasattr(t, 'values'): 
-                  v = t.values
-                  if hasattr(v, 'ndim'): return v
-                  return torch.tensor(v, dtype=torch.float32)
-             return t
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return _symbolic_norm_df(x, 'l1norm_', '_norm.l1norm', {}, 'l1norm')
         import ursina_torch.normalizers as _norm
-        return _norm.l1norm(_get_val(x))
+        return _norm.l1norm(_sym_extract_tensor(x))
 
     def symbolic_l2norm(x):
-        is_sym = hasattr(x, '__class__') and ('DataFrame' in x.__class__.__name__ or 'DF' in x.__class__.__name__ or 'Series' in x.__class__.__name__)
-        if is_sym:
-             ctx = getattr(x, 'ctx', None)
-             in_id = getattr(x, 'id', x)
-             op_id = ctx.get_next_id('l2norm_')
-             node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='_norm.l2norm', inputs=[in_id], params={})
-             ctx.ops_log[op_id] = node
-             return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=[f'{c}_l2norm' for c in x.cols] if hasattr(x, 'cols') and x.cols else ['l2norm'], types=[torch.float32]*(len(x.cols) if hasattr(x, 'cols') and x.cols else 1))
-        def _get_val(t):
-             if hasattr(t, '_data_tensor'): return t._data_tensor
-             if hasattr(t, 'values'): 
-                  v = t.values
-                  if hasattr(v, 'ndim'): return v
-                  return torch.tensor(v, dtype=torch.float32)
-             return t
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return _symbolic_norm_df(x, 'l2norm_', '_norm.l2norm', {}, 'l2norm')
         import ursina_torch.normalizers as _norm
-        return _norm.l2norm(_get_val(x))
+        return _norm.l2norm(_sym_extract_tensor(x))
 
     def symbolic_minmaxnorm(x):
-        is_sym = hasattr(x, '__class__') and ('DataFrame' in x.__class__.__name__ or 'DF' in x.__class__.__name__ or 'Series' in x.__class__.__name__)
-        if is_sym:
-             ctx = getattr(x, 'ctx', None)
-             in_id = getattr(x, 'id', x)
-             op_id = ctx.get_next_id('minmaxnorm_')
-             node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='_norm.minmaxnorm', inputs=[in_id], params={})
-             ctx.ops_log[op_id] = node
-             return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=[f'{c}_minmaxnorm' for c in x.cols] if hasattr(x, 'cols') and x.cols else ['minmaxnorm'], types=[torch.float32]*(len(x.cols) if hasattr(x, 'cols') and x.cols else 1))
-        def _get_val(t):
-             if hasattr(t, '_data_tensor'): return t._data_tensor
-             if hasattr(t, 'values'): 
-                  v = t.values
-                  if hasattr(v, 'ndim'): return v
-                  return torch.tensor(v, dtype=torch.float32)
-             return t
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return _symbolic_norm_df(x, 'minmaxnorm_', '_norm.minmaxnorm', {}, 'minmaxnorm')
         import ursina_torch.normalizers as _norm
-        return _norm.minmaxnorm(_get_val(x))
+        return _norm.minmaxnorm(_sym_extract_tensor(x))
 
     def symbolic_lxnorm(x, order=2.0):
-        is_sym = hasattr(x, '__class__') and ('DataFrame' in x.__class__.__name__ or 'DF' in x.__class__.__name__ or 'Series' in x.__class__.__name__)
-        if is_sym:
-             ctx = getattr(x, 'ctx', None)
-             in_id = getattr(x, 'id', x)
-             op_id = ctx.get_next_id('lxnorm_')
-             node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='_norm.lxnorm', inputs=[in_id], params={'order': order})
-             ctx.ops_log[op_id] = node
-             return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=[f'{c}_lxnorm' for c in x.cols] if hasattr(x, 'cols') and x.cols else ['lxnorm'], types=[torch.float32]*(len(x.cols) if hasattr(x, 'cols') and x.cols else 1))
-        def _get_val(t):
-             if hasattr(t, '_data_tensor'): return t._data_tensor
-             if hasattr(t, 'values'): 
-                  v = t.values
-                  if hasattr(v, 'ndim'): return v
-                  return torch.tensor(v, dtype=torch.float32)
-             return t
+        if isinstance(x, (pp.DataFrame, ps.DF)):
+            return _symbolic_norm_df(x, 'lxnorm_', '_norm.lxnorm', {'order': order}, 'lxnorm')
         import ursina_torch.normalizers as _norm
-        return _norm.lxnorm(_get_val(x), order=order)
+        return _norm.lxnorm(_sym_extract_tensor(x), order=order)
 
     def symbolic_wtaver(weights, features):
-        is_sym = any(hasattr(x, '__class__') and ('DataFrame' in x.__class__.__name__ or 'DF' in x.__class__.__name__ or 'Series' in x.__class__.__name__) for x in [weights, features])
-        if is_sym:
+        if isinstance(weights, (pp.DataFrame, ps.DF)) or isinstance(features, (pp.DataFrame, ps.DF)):
              ctx = getattr(weights, 'ctx', getattr(features, 'ctx', None))
              w_id = getattr(weights, 'id', weights)
              f_id = getattr(features, 'id', features)
              op_id = ctx.get_next_id('wtaver_')
              node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='_defuz.wtaver', inputs=[w_id, f_id], params={})
              ctx.ops_log[op_id] = node
-             return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=['wtaver'], types=[torch.float32])
-        def _get_val(t):
-             if hasattr(t, '_data_tensor'): return t._data_tensor
-             if hasattr(t, 'values'): 
-                  v = t.values
-                  if hasattr(v, 'ndim'): return v
-                  return torch.tensor(v, dtype=torch.float32)
-             return t
+             w_sh = getattr(weights, 'shape', None)
+             f_sh = getattr(features, 'shape', None)
+             n_rows = w_sh[0] if (w_sh and len(w_sh) >= 2 and isinstance(w_sh[0], int) and w_sh[0] > 1) else (f_sh[0] if (f_sh and len(f_sh) >= 2 and isinstance(f_sh[0], int) and f_sh[0] > 1) else None)
+             out_cols = ['wtaver']
+             out_shape = (n_rows, 1) if n_rows is not None else None
+             res_df = pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=out_cols, types=[torch.float32], shape=out_shape)
+             res_df._col_widths = {'wtaver': 1}
+             return res_df
         import ursina_torch.defuzzification as _defuz
-        return _defuz.wtaver(_get_val(weights), _get_val(features))
+        return _defuz.wtaver(_sym_extract_tensor(weights), _sym_extract_tensor(features))
 
     def symbolic_matmul(a, b):
         def _to_tensor(x):
@@ -335,9 +606,16 @@ def execute_script(param_dict):
              ctx.ops_log[op_id] = node
              cols = ['result']
              shape_val = getattr(tb, 'shape', []) or []
-             if shape_val and len(shape_val) >= 2:
-                  cols = [f'features_{i}' for i in range(shape_val[-1])]
-             res_df = pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=cols, types=[torch.float32]*len(cols))
+             ta_shape = getattr(ta, 'shape', None)
+             if shape_val and len(shape_val) >= 2 and shape_val[-1] is not None and shape_val[-1] > 1:
+                  out_dim = shape_val[-1]
+             else:
+                  out_dim = _df_width_hint(tb)
+             if out_dim > 1:
+                  cols = [f'features_{i}' for i in range(out_dim)]
+             out_shape = (ta_shape[0], out_dim) if (ta_shape is not None and len(ta_shape) >= 1 and isinstance(ta_shape[0], int) and ta_shape[0] >= 1) else None
+             res_df = pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=cols, types=[torch.float32]*len(cols), shape=out_shape)
+             res_df._col_widths = _unit_col_widths(cols)
              if chunk_size: res_df.chunk_size = chunk_size
              return res_df
              
@@ -515,6 +793,8 @@ def execute_script(param_dict):
 
 
     def symbolic_one_hot(x, num_classes=-1):
+        if isinstance(num_classes, float) and num_classes.is_integer():
+            num_classes = int(num_classes)
         if hasattr(x, 'one_hot'): return x.one_hot(num_classes)
         is_sym = hasattr(x, '__class__') and ('DataFrame' in x.__class__.__name__ or 'DF' in x.__class__.__name__ or 'Series' in x.__class__.__name__)
         if is_sym:
@@ -524,7 +804,12 @@ def execute_script(param_dict):
             node = ps.IRNode(target_id=op_id, op_type='variadic_op', func_name='torch.nn.functional.one_hot', inputs=[x_id], params={'num_classes': num_classes})
             ctx.ops_log[op_id] = node
             n_cols = num_classes if (isinstance(num_classes, int) and num_classes > 0) else 1
-            return pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=[f'c_{i}' for i in range(n_cols)], types=[torch.float32] * n_cols)
+            x_sh = getattr(x, 'shape', None)
+            out_shape = (x_sh[0], n_cols) if (x_sh is not None and len(x_sh) >= 1 and isinstance(x_sh[0], int) and x_sh[0] > 1) else None
+            out_cols = [f'c_{i}' for i in range(n_cols)]
+            res_df = pp.DataFrame(ctx=ctx, id=op_id, prev_ops=node, cols=out_cols, types=[torch.float32] * n_cols, shape=out_shape)
+            res_df._col_widths = _unit_col_widths(out_cols)
+            return res_df
         def _get_val(x):
             if hasattr(x, '_data_tensor'): return x._data_tensor
             if hasattr(x, 'values'): return torch.as_tensor(x.values)
@@ -575,6 +860,29 @@ def execute_script(param_dict):
     sigmoid = symbolic_sigmoid
     tanh = symbolic_tanh
     softmax = symbolic_softmax
+    stop_grad = symbolic_stop_grad
+    grad_reverse = symbolic_grad_reverse
+    grad = symbolic_grad
+    pinv = symbolic_pinv
+    solve = symbolic_solve
+    cholesky = symbolic_cholesky
+    eigh = symbolic_eigh
+    eigh_vals = symbolic_eigh_vals
+    eigh_vecs = symbolic_eigh_vecs
+    logdet = symbolic_logdet
+    det = symbolic_det
+    transpose = symbolic_transpose
+    trace = symbolic_trace
+    diag = symbolic_diag
+    eye = symbolic_eye
+    entmax = symbolic_entmax15
+    entmax15 = symbolic_entmax15
+    entmax_elastic = symbolic_entmax_elastic
+    elastic_entmax = symbolic_entmax_elastic
+    soft_if_blend = symbolic_soft_if
+    soft_case_blend = symbolic_soft_case
+    soft_min = symbolic_minimum
+    soft_max = symbolic_maximum
     l1norm = symbolic_l1norm
     l2norm = symbolic_l2norm
     minmaxnorm = symbolic_minmaxnorm

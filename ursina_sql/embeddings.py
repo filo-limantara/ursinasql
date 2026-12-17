@@ -213,7 +213,7 @@ def compute_dynamic_cron(
             t = fstr_kwargs.get(var)
             if t is not None:
                 t = t.reshape(-1, 1).to(torch.int64)
-                cond = (t > 0) & ((current_val % t) == 0)
+                cond = (t > 0) & ((current_val % t.clamp_min(1)) == 0)
                 mask &= cond
             return
 
@@ -408,7 +408,7 @@ def compute_dynamic_cron(
             t = fstr_kwargs.get(var)
             if t is not None:
                 t = t.reshape(-1, 1).to(torch.int64)
-                cond = (t > 0) & ((current_val % t) == 0)
+                cond = (t > 0) & ((current_val % t.clamp_min(1)) == 0)
                 mask &= cond
             return
 

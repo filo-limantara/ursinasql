@@ -11,6 +11,7 @@ system.watchdog.start(60.0, mem_limit)
 system.enter_sandbox()
 try:
     from .ir import *
+    from .ir import _ELEMENTWISE_UNARY_VARIADIC, _ELEMENTWISE_BINARY_VARIADIC
     from .compiler import *
 
     def __getattr__(name):

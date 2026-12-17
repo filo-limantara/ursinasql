@@ -1,14 +1,22 @@
+import torch  # Must be imported first on Windows to prevent DLL cache / load-order errors
 import pytest
 import sys
 import os
 import types
 from pathlib import Path
 
-# Ensure project root and src are on sys.path
+# Ensure project root strictly precedes src on sys.path (case-insensitive on Windows)
 _project_root = Path(__file__).resolve().parent.parent
-for _p in [str(_project_root), str(_project_root / "src")]:
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+_root_str = str(_project_root)
+_src_str = str(_project_root / "src")
+_norm_root = os.path.normcase(os.path.abspath(_root_str))
+_norm_src = os.path.normcase(os.path.abspath(_src_str))
+sys.path[:] = [
+    _p for _p in sys.path
+    if not _p or os.path.normcase(os.path.abspath(_p)) not in (_norm_root, _norm_src)
+]
+sys.path.insert(0, _src_str)
+sys.path.insert(0, _root_str)
 
 # Resolve pointer files in workspace root (solidthon, solidmb, solidtm, ursirag)
 for _pointer_name in ["solidthon", "solidmb", "solidtm", "ursirag"]:
@@ -75,8 +83,6 @@ if hasattr(solidthon.runtime, '_original_import'):
 import solidthon.system
 if hasattr(solidthon.system, 'system') and hasattr(solidthon.system.system, 'watchdog'):
     solidthon.system.system.watchdog.start = lambda *args: None
-
-import torch
 
 def pytest_addoption(parser):
     parser.addoption("--new-only", action="store_true")

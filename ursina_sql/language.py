@@ -753,19 +753,69 @@ class PipeNode(BaseNode) : # this node actually just pass the value up
 
 _global_parser = None
 
+def _find_table_source(node):
+    if isinstance(node, Tree):
+        if node.data == 'table_source':
+            return node
+        for ch in node.children:
+            found = _find_table_source(ch)
+            if found is not None:
+                return found
+    return None
+
+
+def _has_bare_outer_alias(ts_node) -> bool:
+    if not isinstance(ts_node, Tree):
+        return False
+    for ch in ts_node.children:
+        if isinstance(ch, Tree) and ch.data == 'table_alias':
+            has_as = any(isinstance(c, Tree) and c.data == 'kword_as' for c in ch.children)
+            if has_as:
+                return False
+            for c in ch.children:
+                if isinstance(c, Token) and c.type in ('CNAME', 'ALIAS_NAME') and c.value.upper() == 'OUTER':
+                    return True
+    return False
+
+
+def _validate_no_bare_outer_join(tree) -> None:
+    if not isinstance(tree, Tree):
+        return
+    for ts_list in tree.iter_subtrees():
+        if ts_list.data != 'table_sources':
+            continue
+        prev_ts = _find_table_source(ts_list.children[0]) if ts_list.children else None
+        for ch in ts_list.children[1:]:
+            if not (isinstance(ch, Tree) and ch.data == 'join_clauses'):
+                continue
+            join_expr = ch.children[0] if ch.children and isinstance(ch.children[0], Tree) else ch
+            for jte in join_expr.children:
+                if not isinstance(jte, Tree):
+                    continue
+                inner = jte.children[0] if jte.children else None
+                if isinstance(inner, Tree) and inner.data == 'simple_join_clause' and _has_bare_outer_alias(prev_ts):
+                    raise ValueError(
+                        "Bare OUTER JOIN is ambiguous; use LEFT OUTER JOIN, RIGHT OUTER JOIN, FULL OUTER JOIN, ANTI OUTER JOIN, or EXCLUSIVE JOIN."
+                    )
+                prev_ts = _find_table_source(inner)
+
+
 def parse_sql(sql: str, registry=None) -> Optional[Tree]:
     global _global_parser
     if _global_parser is None:
-        _global_parser = Lark(f"{cfg_str}\n{cfg_extension_str}", start='start', parser='earley')
+        _global_parser = Lark(f"{cfg_str}\n{cfg_extension_str}", start='start', parser='lalr')
     
     tree = _global_parser.parse(sql)
+    _validate_no_bare_outer_join(tree)
     
     if registry is not None:
         for node in tree.iter_subtrees():
             if node.data == 'udf_expr':
                 func_node = node.children[0]
                 if func_node.data == 'udf_function':
-                    func_name = ".".join(child.value for child in func_node.children)
+                    func_name = ".".join(
+                        t.value for t in func_node.scan_values(lambda v: isinstance(v, Token) and v.type != 'DOT')
+                    )
                     if func_name in registry and getattr(registry[func_name], 'udf_type', None) == 'udaf':
                         node.data = 'udaf_expr'
                         func_node.data = 'udaf_function'

@@ -10,7 +10,9 @@ system.enter_sandbox()
 try:
     '\n    ursinas_core.ir\n    ~~~~~~~~~~~~~~~\n    Framework-agnostic Intermediate Representation primitives.\n    Solidified for strict memory protection.\n    '
     from typing import List, Any, Optional
-    import inspect
+    import os
+    import sys
+    import linecache
     from solidthon.core import solid
     from .protocols import ISchema, IRNodeProtocol
 
@@ -49,16 +51,20 @@ try:
             obj.inputs = list(inputs)
             obj.params = params if params is not None else {}
             obj.metadata = {}
-            _source_context = None
-            _SKIP_PATTERNS = ('ursina_torch.ssa.py', 'ursina_torch', 'ursinas_core', '<string>', 'importlib')
-            stack = inspect.stack()
-            for frame_info in stack:
-                filename = frame_info.filename
-                if any((pat in filename for pat in _SKIP_PATTERNS)):
-                    continue
-                line = frame_info.code_context[0].strip() if frame_info.code_context else 'Unknown'
-                _source_context = line
-                break
+            _source_context = ''
+            if os.environ.get('URSINA_CAPTURE_SOURCE_CONTEXT') == '1':
+                _SKIP_PATTERNS = ('ursina_torch.ssa.py', 'ursina_torch', 'ursinas_core', '<string>', 'importlib', 'solidthon')
+                try:
+                    frame = sys._getframe(1)
+                    while frame is not None:
+                        filename = frame.f_code.co_filename
+                        if not any(pat in filename for pat in _SKIP_PATTERNS):
+                            line = linecache.getline(filename, frame.f_lineno).strip()
+                            _source_context = line or 'Unknown'
+                            break
+                        frame = frame.f_back
+                except Exception:
+                    _source_context = ''
             obj.source_context = _source_context
             return obj
 

@@ -1,31 +1,22 @@
-# Byte-compiled / optimized / DLL files
+# Python & Bytecode
 __pycache__/
 *.py[cod]
 *$py.class
-
-# Distribution / packaging
-dist/
-build/
 *.egg-info/
-*.egg
+.eggs/
+build/
+dist/
 
-# Testing & Coverage
+# Test & Cache Artifacts
 .pytest_cache/
 .hypothesis/
-coverage_math.log
-*.log
+.coverage
+htmlcov/
+sql_coverage_cache.jsonl
 
-# Environments & IDEs
+# Local Environments & OS Files
 .env
-*.env
 .venv/
-env/
 venv/
-ENV/
-.vscode/
-.idea/
-
-# OS specific
-Thumbs.db
 .DS_Store
-
+Thumbs.db

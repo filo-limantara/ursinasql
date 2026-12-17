@@ -1,7 +1,0 @@
-{
-    "regen_sim1": "SELECT * FROM src WHERE name IS SIMILAR TO 'John'",
-    "regen_sim3": "SELECT * FROM src WHERE name IS SIMILAR TO 'John' USING LANGUAGE 'en' MODEL 'gpt-4'",
-    "regen_sim4": "SELECT * FROM src WHERE name IS SIMILAR TO 'John' WITH HARD TRESHOLD 0.7",
-    "regen_fuzz2": "SELECT * FROM src WHERE a IS NOT b",
-    "regen_rnd1": "SELECT * FROM src WHERE ts AROUND '00 12 * * *'"
-}

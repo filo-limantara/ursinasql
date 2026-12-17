@@ -14,6 +14,20 @@ try:
     from typing import TYPE_CHECKING
     import importlib
     __version__ = '0.7.0-beta'
+    _ELEMENTWISE_UNARY_VARIADIC = frozenset({
+        'torch.acos', 'torch.acosh', 'torch.asin', 'torch.asinh', 'torch.atan', 'torch.atanh',
+        'torch.cos', 'torch.cosh', 'torch.sin', 'torch.sinh', 'torch.tan', 'torch.tanh',
+        'torch.abs', 'torch.ceil', 'torch.exp', 'torch.floor', 'torch.log', 'torch.round',
+        'torch.sign', 'torch.sqrt', 'torch.rad2deg', 'torch.deg2rad', 'torch.neg',
+        'torch.relu', 'torch.sigmoid', 'torch.gelu', 'torch.silu', 'torch.softplus',
+        'torch.erf', 'torch.rsqrt', 'torch.log1p', 'torch.expm1', 'torch.reciprocal',
+        'torch.square',
+    })
+    _ELEMENTWISE_BINARY_VARIADIC = frozenset({
+        'add', 'sub', 'mul', 'div',
+        'torch.add', 'torch.sub', 'torch.mul', 'torch.div',
+        'torch.pow', 'torch.atan2', 'torch.minimum', 'torch.maximum',
+    })
     from ursinas_core import IRNode, Schema, BackendEngine, BaseDF
     from ursinas_core import uuid_as_variable, pretty_print
     from ursinas_core.context import CTX as _BaseCTX
@@ -195,11 +209,27 @@ try:
                 elif ir.op_type == 'soft_filter':
                     return f'{target} = {inputs[0]} * {inputs[1]}'
                 elif ir.op_type == 'soft_merge':
-                    sdim = ir.params.get('softmax_dim')
-                    expr = f'torch.matmul({inputs[2]}, {inputs[1]})'
-                    if sdim is not None:
-                        expr = f'torch.softmax({expr}, dim={sdim})'
-                    return f'{target}_f = {expr} \n            {target} = torch.cat(({inputs[0]}, {target}_f), dim=1)'
+                    params = ir.params or {}
+                    metric = params.get('metric', 'precomputed')
+                    norm = params.get('norm')
+                    if norm is None and params.get('softmax_dim') is not None:
+                        norm = 'softmax'
+                    rk_idx = params.get('rkeys_idx')
+                    a_idx = params.get('alpha_idx')
+                    rk_expr = inputs[rk_idx] if rk_idx is not None else 'None'
+                    a_expr = inputs[a_idx] if a_idx is not None else repr(params.get('alpha_val'))
+                    is_theta = params.get('is_theta', True)
+                    dim = params.get('dim', -1)
+                    b_idx = params.get('blend_indices')
+                    scale_by_dk = bool(params.get('scale_by_dk', False))
+                    expose_score = bool(params.get('expose_score', False))
+                    blend_right = bool(params.get('blend_right', True))
+                    return f'{target} = pp.soft_merge_tensors({inputs[0]}, {inputs[1]}, {inputs[2]}, rkeys={rk_expr}, metric={repr(metric)}, norm={repr(norm)}, alpha={a_expr}, is_theta={is_theta}, dim={dim}, blend_indices={repr(b_idx)}, scale_by_dk={scale_by_dk}, expose_score={expose_score}, blend_right={blend_right})'
+                elif ir.op_type == 'entmax_elastic':
+                    params = ir.params or {}
+                    a_idx = params.get('alpha_idx')
+                    coeff_expr = inputs[a_idx] if a_idx is not None else repr(params.get('coeff_val'))
+                    return f"from ursina_torch.normalizers import entmax_elastic\n            {target} = entmax_elastic({inputs[0]}, {coeff_expr}, is_theta={params.get('is_theta', True)}, dim={params.get('dim', -1)}, n_iter={params.get('n_iter', 20)})"
                 elif ir.op_type == 'unary_op':
                     kwarg_str = ', '.join([f'{k}={v}' for k, v in ir.params.items()])
                     if kwarg_str:
@@ -232,6 +262,10 @@ try:
                         return f"{target} = {ir.func_name if ir.func_name.startswith('torch.') else 'torch.' + ir.func_name}({args_str})"
                     if ir.func_name == 'l2_dist':
                         return f'{target} = torch.cdist({args_str})'
+                    if ir.func_name == 'sq_l2_dist':
+                        return f"from ursina_torch.linalg_ops import sq_l2_dist as _sq_l2_dist\n            {target} = _sq_l2_dist({args_str})"
+                    if ir.func_name == 'l1_dist':
+                        return f'{target} = torch.cdist({args_str}, p=1.0)'
                     if ir.func_name == 'min_index':
                         return f'{target} = torch.argmin({args_str}, dim=1)'
                     if ir.func_name == 'min':
@@ -256,6 +290,25 @@ try:
                     return f'{target} = pp.apply_window_function({args_str}, {kwargs_str})'
                 elif ir.op_type == 'case_when':
                     return f"{target} = pp.apply_case_when({', '.join(inputs)}, cases={ir.params.get('cases')}, default={ir.params.get('default')})"
+                elif ir.op_type == 'soft_if':
+                    is_margin = bool(ir.params.get('is_margin', False))
+                    tau = float(ir.params.get('tau', 1.0))
+                    return f"{target} = pp.soft_if_tensors({inputs[0]}, {inputs[1]}, {inputs[2]}, is_margin={is_margin}, tau={tau})"
+                elif ir.op_type == 'soft_case':
+                    norm = ir.params.get('norm', 'entmax15')
+                    is_theta = bool(ir.params.get('is_theta', True))
+                    n_iter = int(ir.params.get('n_iter', 20))
+                    n_conds = int(ir.params.get('n_conds', 0))
+                    alpha_idx = ir.params.get('alpha_idx')
+                    if alpha_idx is not None:
+                        alpha_arg = inputs[alpha_idx]
+                        val_end = alpha_idx
+                    else:
+                        alpha_arg = repr(ir.params.get('alpha_val'))
+                        val_end = len(inputs)
+                    cond_args = ', '.join(inputs[:n_conds])
+                    val_args = ', '.join(inputs[n_conds:val_end])
+                    return f"{target} = pp.soft_case_tensors([{cond_args}], [{val_args}], norm='{norm}', alpha={alpha_arg}, is_theta={is_theta}, n_iter={n_iter})"
                 elif ir.op_type.startswith('dt_'):
                     part = ir.op_type.replace('dt_', '')
                     return f"{target} = pp.apply_dt_part({inputs[0]}, part='{part}')"
@@ -318,28 +371,106 @@ try:
             traverse(self.id)
             return code
 
-        def soft_filter(self, mask: Union[float, DF]) -> DF:
-            """Fuzzy filtering: df * mask (broadcasting supported)"""
+        def soft_filter(self, mask: Union[float, DF], scale_mask: list = None) -> DF:
+            """Fuzzy filtering: df * mask (broadcasting supported; optional scale_mask preserves IDs/keys)"""
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
             if isinstance(mask, DF):
                 mask.mk_node(_new_id)
-            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=IRNode(target_id=_new_id, op_type='soft_filter', func_name='torch.mul', inputs=[self.id, mask.id if isinstance(mask, DF) else mask]), id=_new_id, shape=self.shape)
+            params = {'scale_mask': scale_mask} if scale_mask is not None else {}
+            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=IRNode(target_id=_new_id, op_type='soft_filter', func_name='torch.mul', inputs=[self.id, mask.id if isinstance(mask, DF) else mask], params=params), id=_new_id, shape=self.shape)
 
-        def soft_merge(self, other: DF, weights: Union[torch.Tensor, DF], softmax_dim: Union[int, None]=None) -> DF:
+        def soft_merge(
+            self,
+            other: DF,
+            weights: Union[torch.Tensor, DF],
+            softmax_dim: Union[int, None] = None,
+            right_keys: Union[torch.Tensor, DF, None] = None,
+            metric: str = 'precomputed',
+            norm: Union[str, None] = None,
+            alpha: Union[float, torch.Tensor, DF, None] = None,
+            is_theta: bool = True,
+            dim: int = -1,
+            right_alias: Union[str, None] = None,
+            blend_cols: Union[list, None] = None,
+            blend_indices: Union[list, None] = None,
+            scale_by_dk: bool = False,
+            expose_score: bool = False,
+            blend_right: bool = True,
+            score_width: Union[int, None] = None,
+            score_col: Union[str, None] = None,
+        ) -> DF:
             """
-            Fuzzy Join/Merge: new_features = weights @ other.
-            Result is concat(self, new_features).
+            Fuzzy Join/Merge: weights = normalize(scores(left, right)), blended = weights @ other.
+            Result is concat(self, blended[, weights]).
             """
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
             other.mk_node(_new_id)
             if isinstance(weights, DF):
                 weights.mk_node(_new_id)
-            new_cols = [f'soft_{c}' for c in other.cols]
-            final_cols = self.cols + new_cols
-            final_types = self.types + other.types
-            return self.__class__(ctx=self.ctx, cols=final_cols, types=final_types, db_name=self.db_name, prev_ops=IRNode(target_id=_new_id, op_type='soft_merge', func_name='torch.matmul', inputs=[self.id, other.id, weights.id if isinstance(weights, DF) else weights], params={'softmax_dim': softmax_dim}), id=_new_id)
+
+            inputs = [self.id, other.id, weights.id if isinstance(weights, DF) else weights]
+            params = {
+                'softmax_dim': softmax_dim,
+                'metric': metric,
+                'norm': norm if norm is not None else ('softmax' if softmax_dim is not None else 'entmax15'),
+                'is_theta': bool(is_theta),
+                'dim': dim,
+                'blend_indices': blend_indices,
+                'scale_by_dk': bool(scale_by_dk),
+                'expose_score': bool(expose_score),
+                'blend_right': bool(blend_right),
+                'score_width': score_width,
+            }
+            if right_keys is not None:
+                if isinstance(right_keys, DF):
+                    right_keys.mk_node(_new_id)
+                params['rkeys_idx'] = len(inputs)
+                inputs.append(right_keys.id if isinstance(right_keys, DF) else right_keys)
+            if alpha is not None:
+                if isinstance(alpha, DF):
+                    alpha.mk_node(_new_id)
+                    params['alpha_idx'] = len(inputs)
+                    inputs.append(alpha.id)
+                else:
+                    params['alpha_val'] = alpha
+
+            final_cols = list(self.cols)
+            final_types = list(self.types)
+            seen = set(final_cols)
+            if blend_right:
+                r_cols = blend_cols if blend_cols is not None else list(other.cols)
+                r_types = [other.types[other.cols.index(c)] if (other.cols and c in other.cols and other.types) else torch.float32 for c in r_cols]
+                suff = f'_{right_alias}' if right_alias else '_soft'
+                new_cols = []
+                for c in r_cols:
+                    tc = c if c not in seen else f'{c}{suff}'
+                    while tc in seen:
+                        tc = f'{tc}_r'
+                    seen.add(tc)
+                    new_cols.append(tc)
+                final_cols.extend(new_cols)
+                final_types.extend(r_types)
+            if expose_score:
+                base_sc = score_col or '__score__'
+                score_c = base_sc if base_sc not in seen else f'{base_sc}_{right_alias or "soft"}'
+                final_cols.append(score_c)
+                final_types.append(torch.float32)
+            return self.__class__(
+                ctx=self.ctx,
+                cols=final_cols,
+                types=final_types,
+                db_name=self.db_name,
+                prev_ops=IRNode(
+                    target_id=_new_id,
+                    op_type='soft_merge',
+                    func_name='soft_merge',
+                    inputs=inputs,
+                    params=params,
+                ),
+                id=_new_id,
+            )
 
         def hard_filter(self, threshold: float=0.5) -> DF:
             """Binary filtering with STE: forward=Step, backward=Identity"""
@@ -408,6 +539,124 @@ try:
         def entmax(self, dim=-1):
             return self.unary_op('entmax15', dim=dim)
 
+        def entmax_elastic(self, coeff, is_theta: bool=True, dim: int=-1, n_iter: int=20) -> DF:
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            inputs = [self.id]
+            params = {'is_theta': bool(is_theta), 'dim': dim, 'n_iter': n_iter}
+            if isinstance(coeff, DF):
+                coeff.mk_node(_new_id)
+                params['alpha_idx'] = len(inputs)
+                inputs.append(coeff.id)
+            else:
+                params['coeff_val'] = coeff
+            return self.__class__(
+                ctx=self.ctx,
+                cols=self.cols,
+                types=self.types,
+                db_name=self.db_name,
+                prev_ops=IRNode(target_id=_new_id, op_type='entmax_elastic', func_name='entmax_elastic', inputs=inputs, params=params),
+                id=_new_id,
+                shape=self.shape,
+            )
+
+        @staticmethod
+        def _resolve_output_df_cls(primary_cls, candidates, num_cols: int):
+            for obj in candidates:
+                if isinstance(obj, DF) and obj.__class__.__name__ == 'DataFrame':
+                    return obj.__class__
+            if num_cols > 1 or primary_cls.__name__ == 'Series':
+                for base in primary_cls.__mro__:
+                    if base.__name__ == 'DataFrame':
+                        return base
+                return DF
+            return primary_cls
+
+        def soft_if(self, true_val, false_val=0.0, is_margin: bool=False, tau: float=1.0) -> DF:
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            inputs = [self.id]
+            for branch in (true_val, false_val):
+                if isinstance(branch, DF):
+                    branch.mk_node(_new_id)
+                    inputs.append(branch.id)
+                else:
+                    inputs.append(branch)
+            out_cols = true_val.cols if isinstance(true_val, DF) and true_val.cols else (
+                false_val.cols if isinstance(false_val, DF) and false_val.cols else [f'{_new_id}_c0']
+            )
+            out_types = true_val.types if isinstance(true_val, DF) and true_val.types else (
+                false_val.types if isinstance(false_val, DF) and false_val.types else [torch.float32]
+            )
+            out_cls = self._resolve_output_df_cls(self.__class__, (true_val, false_val), len(out_cols))
+            return out_cls(
+                ctx=self.ctx,
+                cols=out_cols,
+                types=out_types,
+                db_name=self.db_name,
+                prev_ops=IRNode(
+                    target_id=_new_id,
+                    op_type='soft_if',
+                    func_name='soft_if',
+                    inputs=inputs,
+                    params={'is_margin': bool(is_margin), 'tau': float(tau)},
+                ),
+                id=_new_id,
+            )
+
+        def soft_case(self, cond_scores: list, branch_values: list, norm: str='entmax15', alpha=None, is_theta: bool=True, n_iter: int=20) -> DF:
+            if not cond_scores or len(cond_scores) != len(branch_values):
+                raise ValueError('soft_case requires non-empty cond_scores and branch_values of equal length')
+            _new_id = self.ctx.get_next_id()
+            inputs = []
+            for c in cond_scores:
+                if isinstance(c, DF):
+                    c.mk_node(_new_id)
+                    inputs.append(c.id)
+                else:
+                    inputs.append(c)
+            out_cols = None
+            out_types = None
+            for v in branch_values:
+                if isinstance(v, DF):
+                    v.mk_node(_new_id)
+                    inputs.append(v.id)
+                    if out_cols is None and v.cols:
+                        out_cols = v.cols
+                        out_types = v.types
+                else:
+                    inputs.append(v)
+            params = {
+                'norm': norm,
+                'is_theta': bool(is_theta),
+                'n_iter': int(n_iter),
+                'n_conds': len(cond_scores),
+            }
+            if isinstance(alpha, DF):
+                alpha.mk_node(_new_id)
+                params['alpha_idx'] = len(inputs)
+                inputs.append(alpha.id)
+            else:
+                params['alpha_val'] = alpha
+            if out_cols is None:
+                out_cols = [f'{_new_id}_c0']
+                out_types = [torch.float32]
+            out_cls = self._resolve_output_df_cls(self.__class__, branch_values, len(out_cols))
+            return out_cls(
+                ctx=self.ctx,
+                cols=out_cols,
+                types=out_types,
+                db_name=self.db_name,
+                prev_ops=IRNode(
+                    target_id=_new_id,
+                    op_type='soft_case',
+                    func_name='soft_case',
+                    inputs=inputs,
+                    params=params,
+                ),
+                id=_new_id,
+            )
+
 
         def agg(self, fx: str, dim: int=0) -> DF:
             _new_id = self.ctx.get_next_id()
@@ -428,9 +677,21 @@ try:
             if fx == 'matmul':
                 if args and isinstance(args[0], DF):
                     num_new_cols = len(args[0].cols)
-            elif fx in ['add', 'sub', 'mul', 'div']:
+            elif fx in ('l2_dist', 'sq_l2_dist', 'l1_dist'):
                 if args and isinstance(args[0], DF):
-                    num_new_cols = max(len(self.cols), len(args[0].cols))
+                    r_arg = args[0]
+                    if getattr(r_arg, 'shape', None) and len(r_arg.shape) >= 1 and r_arg.shape[0]:
+                        num_new_cols = int(r_arg.shape[0])
+                    elif hasattr(r_arg, 'data') and hasattr(r_arg.data, '__len__'):
+                        num_new_cols = len(r_arg.data)
+            elif fx in _ELEMENTWISE_UNARY_VARIADIC:
+                num_new_cols = len(self.cols)
+            elif fx in _ELEMENTWISE_BINARY_VARIADIC:
+                r_obj = None
+                if args:
+                    r_obj = args[0] if isinstance(args[0], DF) else self.ctx.hash_table.get(args[0])
+                if isinstance(r_obj, DF):
+                    num_new_cols = max(len(self.cols), len(r_obj.cols))
                 else:
                     num_new_cols = len(self.cols)
             if num_new_cols == len(self.cols):

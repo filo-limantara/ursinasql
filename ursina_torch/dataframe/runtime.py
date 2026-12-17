@@ -513,6 +513,9 @@ try:
     def l2_dist(*args, **kwargs):
         return _delegate('l2_dist', *args, **kwargs)
 
+    def sq_l2_dist(*args, **kwargs):
+        return _delegate('sq_l2_dist', *args, **kwargs)
+
     def add(*args, **kwargs):
         return _delegate('add', *args, **kwargs)
 

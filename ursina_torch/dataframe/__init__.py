@@ -10,7 +10,7 @@ mem_limit = float(os.environ.get('URSINA_TEST_MEM', '50.0'))
 system.watchdog.start(60.0, mem_limit)
 system.enter_sandbox()
 try:
-    from .core import DataFrame, Series, Window, GroupBy, Index
+    from .core import DataFrame, Series, Window, GroupBy, Index, eye
     from .runtime import *
 finally:
     system.watchdog.stop()

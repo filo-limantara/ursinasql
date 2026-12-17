@@ -410,16 +410,6 @@ class var_decl_stmt(BaseNode) :
     raise NotImplementedError("generate() must be implemented for var_decl_stmt class")
 class var_name(PipeNode) : pass
 
-class var_assignment_stmt(BaseNode) : 
-  def __init__(self, compile_ctx, parent:Union[Any,None]=None
-    , var_name:Union['var_name',None]=None , var_assignment_clause:Union['var_assignment_clause',None]=None ): 
-    super().__init__(compile_ctx, parent)
-    self.var_name = var_name
-    self.var_assignment_clause = var_assignment_clause
-  def main(self):
-    raise NotImplementedError("main() must be implemented for var_assignment_stmt class")
-  def generate(self):
-    raise NotImplementedError("generate() must be implemented for var_assignment_stmt class")
 class var_assignment_clause(PipeNode) : pass
 
 class var_assignment_expr(BaseNode) : 
@@ -4511,4 +4501,74 @@ class str_expr1(PipeNode): pass
 class str_expr2(PipeNode): pass
 class bool_logic_expr1(PipeNode): pass
 class bool_logic_expr2(PipeNode): pass
+
+# Plan 43 Phase 1 — FOL Grammar AST Node Classes
+class fol_stmt_tail(PipeNode): pass
+class fol_ident(PipeNode): pass
+class var_int_type(PipeNode): pass
+class var_float_type(PipeNode): pass
+class var_str_type(PipeNode): pass
+class let_with_clause(PipeNode): pass
+class fol_let_rhs(PipeNode): pass
+class domain_with_clause(PipeNode): pass
+class domain_spec(PipeNode): pass
+class domain_typed_spec(PipeNode): pass
+class domain_type_spec(PipeNode): pass
+class domain_check_body(PipeNode): pass
+class relation_with_clause(PipeNode): pass
+class predicate_with_clause(PipeNode): pass
+class typed_param_list(PipeNode): pass
+class typed_param(PipeNode): pass
+class predicate_body(PipeNode): pass
+class cast_bool_declaration_at_threshold(PipeNode): pass
+class cast_fuzzy_declaration_at_threshold(PipeNode): pass
+class fol_quantifier_expr(PipeNode): pass
+class for_all_expr(PipeNode): pass
+class there_exists_expr(PipeNode): pass
+class fol_quant_body(PipeNode): pass
+class fol_using_quant(PipeNode): pass
+class fol_domain_quant(PipeNode): pass
+class fol_quant_guard(PipeNode): pass
+class fol_formula(PipeNode): pass
+class fol_negation_expr(PipeNode): pass
+class not_true_expr(PipeNode): pass
+class not_false_expr(PipeNode): pass
+class in_subquery_expr(PipeNode): pass
+class schema_with_clause(PipeNode): pass
+class schema_col_list(PipeNode): pass
+class schema_col_binding(PipeNode): pass
+class schema_col_type(PipeNode): pass
+class configured_stmts(PipeNode): pass
+class exists_subquery_expr(PipeNode): pass
+class quantified_subquery_expr(PipeNode): pass
+
+# Plan 43b Phase 0 — HOL Grammar AST Node Classes
+class define_type_clause(PipeNode): pass
+class define_function_clause(PipeNode): pass
+class define_function_body(PipeNode): pass
+class hol_type_param_list(PipeNode): pass
+class hol_type_expr(PipeNode): pass
+class hol_func_type(PipeNode): pass
+class hol_named_type(PipeNode): pass
+class hol_type_args(PipeNode): pass
+class hol_type_list(PipeNode): pass
+class lambda_expr(PipeNode): pass
+class lambda_brac_or_call(PipeNode): pass
+class ho_call_suffix(PipeNode): pass
+class fol_domain_tail(PipeNode): pass
+class fol_domain_named_tail(PipeNode): pass
+class hol_family_quant_fn(PipeNode): pass
+class hol_for_all_expr(PipeNode): pass
+class hol_there_exists_expr(PipeNode): pass
+class hol_callable_list(PipeNode): pass
+class hol_callable_item(PipeNode): pass
+class udf_call_suffix(PipeNode): pass
+class kword_define_type(PipeNode): pass
+class kword_define_function(PipeNode): pass
+class kword_returns(PipeNode): pass
+class kword_lambda(PipeNode): pass
+class kword_for_all_ho(PipeNode): pass
+class kword_there_exists_ho(PipeNode): pass
+
+
 

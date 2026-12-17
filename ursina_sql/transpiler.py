@@ -1,8 +1,9 @@
 import sqlglot
 from sqlglot import exp
 import textwrap
-from .ursinasqlv2 import UrsinaSQL, ConfigBlock, OptimizedTable, WithParameters, ParameterDecl, SingleParameter, DotJoin, Similar, Around, Matmul, OptimizedModifier, FuzzyIS, FuzzyIsNot, Equivalent, Implies, FuzzyAnd, FuzzyOr, XOR, FuzzySetDef, FuzzySetCTE, FuzzySetBinding, FuzzySetItem, GanfisMacro, CronFString
+from .ursinasqlv2 import UrsinaSQL, ConfigBlock, OptimizedTable, WithParameters, ParameterDecl, SingleParameter, DotJoin, SoftJoin, SoftWhere, SoftIf, SoftCase, Similar, Around, Matmul, OptimizedModifier, FuzzyIS, FuzzyIsNot, Equivalent, Iff, Implies, FuzzyAnd, FuzzyOr, XOR, FuzzySetDef, FuzzySetCTE, FuzzySetBinding, FuzzySetItem, GanfisMacro, CronFString, WithPattern, NotTrue, NotFalse
 from . import ops
+from .fol_types import parse_logic_mode
 from typing import Dict, Any, Union
 
 __version__ = "0.7.0-beta"
@@ -12,7 +13,11 @@ logger = logging.getLogger(__name__)
 
 _SYMBOLIC_FUNCS = {
     'CROSS_ENTROPY', 'SPARSE_CROSS_ENTROPY', 'ONE_HOT', 'ONEHOT', 'BCE_WITH_LOGITS_LOSS', 'BCE_LOSS', 'MSE_LOSS', 'RELU', 'SIGMOID', 'TANH',
-    'SOFTMAX', 'MATMUL', 'MEAN', 'SIMILARITY', 'COSINE_SIMILARITY',
+    'SOFTMAX', 'ENTMAX', 'ENTMAX15', 'ENTMAX_ELASTIC', 'ELASTIC_ENTMAX', 'SOFT_IF', 'SOFT_CASE', 'SOFT_IF_BLEND', 'SOFT_CASE_BLEND',
+    'SOFT_MIN', 'SOFT_MAX', 'MATMUL', 'MEAN', 'SIMILARITY', 'COSINE_SIMILARITY',
+    'STOP_GRAD', 'GRAD_REVERSE', 'GRAD',
+    'PINV', 'SOLVE', 'CHOLESKY', 'EIGH', 'EIGH_VALS', 'EIGH_VECS',
+    'LOGDET', 'DET', 'TRANSPOSE', 'TRACE', 'DIAG', 'EYE',
     'L1NORM', 'L2NORM', 'MINMAXNORM', 'LXNORM', 'WTAVER',
     'XAVIER', 'KAIMING', 'ZEROS', 'ONES', 'RANDN',
     'LINEAR', 'CONV2D', 'MAXPOOL2D', 'DROPOUT', 'BATCHNORM1D', 'BATCHNORM2D',
@@ -27,6 +32,7 @@ class SQLGlotPPTranspiler:
         self.lines = []
         self.cte_names = set()
         self.parameter_names = {} # Map unqualified param names to p.param_name
+        self.resolved_param_shapes = {}
         self.table_map = {} # Map SQL table/alias to Python variable
         
         
@@ -54,6 +60,9 @@ class SQLGlotPPTranspiler:
             OptimizedModifier: self.walk_optimized_modifier,
             OptimizedTable: self.walk_optimized_table,
             DotJoin: self.walk_dot_join,
+            SoftJoin: self.walk_soft_join,
+            SoftIf: self.walk_soft_if,
+            SoftCase: self.walk_soft_case,
             exp.Join: self.walk_join,
             exp.Table: self.walk_table,
             exp.Column: self.walk_column,
@@ -63,6 +72,7 @@ class SQLGlotPPTranspiler:
             FuzzyIS: self.walk_fuzzy_is,
             FuzzyIsNot: self.walk_fuzzy_is_not,
             Equivalent: self.walk_equivalent,
+            Iff: self.walk_equivalent,
             Implies: self.walk_implies,
             FuzzyAnd: self.walk_fuzzy_and,
             FuzzyOr: self.walk_fuzzy_or,
@@ -70,6 +80,7 @@ class SQLGlotPPTranspiler:
             FuzzySetCTE: self.walk_fuzzysetcte,
             FuzzySetBinding: self.walk_fuzzysetbinding,
             GanfisMacro: self.walk_ganfismacro,
+            WithPattern: self.walk_with_pattern,
             exp.Anonymous: self.walk_anonymous,
             exp.Search: self.walk_search,
             exp.Window: self.walk_window,
@@ -78,6 +89,7 @@ class SQLGlotPPTranspiler:
             exp.In: self.walk_in,
             exp.Between: self.walk_between,
             exp.Bracket: self.walk_bracket,
+            exp.Slice: self.walk_slice,
             exp.Struct: self.walk_struct,
             exp.Tuple: self.walk_tuple,
             exp.Array: self.walk_array,
@@ -94,6 +106,8 @@ class SQLGlotPPTranspiler:
             exp.And: self.walk_logical,
             exp.Or: self.walk_logical,
             exp.Not: self.walk_not,
+            NotTrue: self.walk_not_true,
+            NotFalse: self.walk_not_false,
             exp.BitwiseXor: self.walk_bitwise_xor,
             XOR: self.walk_bitwise_xor,
             exp.Add: self.walk_add,
@@ -108,10 +122,9 @@ class SQLGlotPPTranspiler:
             exp.Identifier: lambda n, s: n.this,
             Matmul: self.walk_matmul,
             exp.Array: self.walk_array,
-            exp.Bracket: lambda n, s: f"{self.walk(n.this, s)}[{self.walk(n.expressions[0], s)}]",
             exp.Paren: lambda n, s: f"({self.walk(n.this, s)})",
-            exp.Sum: self.walk_sum,
-            exp.Avg: self.walk_avg,
+            exp.Sum: lambda n, s: self.walk_group_agg(n, s, "sum", prefix="sum"),
+            exp.Avg: lambda n, s: self.walk_group_agg(n, s, "mean", prefix="avg"),
             exp.Boolean: lambda n, s: str(n.this),
             exp.DPipe: self.walk_dpipe,
             exp.RawString: self.walk_rawstring,
@@ -123,7 +136,7 @@ class SQLGlotPPTranspiler:
             exp.Acos: "torch.acos", exp.Acosh: "torch.acosh", exp.Asin: "torch.asin",
             exp.Asinh: "torch.asinh", exp.Atan: "torch.atan", exp.Atanh: "torch.atanh",
             exp.Cos: "torch.cos", exp.Cosh: "torch.cosh", exp.Sin: "torch.sin",
-            exp.Sinh: "torch.sinh", exp.Tan: "torch.tan", exp.Tanh: "torch.tanh",
+            exp.Sinh: "torch.sinh", exp.Tan: "torch.tan", exp.Tanh: "tanh",
             exp.Abs: "torch.abs", exp.Cbrt: "torch.sqrt", exp.Ceil: "torch.ceil",
             exp.Exp: "torch.exp", exp.Floor: "torch.floor", exp.Ln: "torch.log",
             exp.Log: "torch.log",
@@ -147,11 +160,12 @@ class SQLGlotPPTranspiler:
         self._walk_dispatch[exp.ManhattanDistance] = lambda n, s: self.walk_mapped_binary_custom(n, s, "torch.nn.functional.pairwise_distance({a}, {b}, p=1.0)")
         
         # Stats & Aggs
-        self._walk_dispatch[exp.Min] = lambda n, s: self.walk_mapped_method(n, s, "min")
-        self._walk_dispatch[exp.Max] = lambda n, s: self.walk_mapped_method(n, s, "max")
-        self._walk_dispatch[exp.Stddev] = lambda n, s: self.walk_mapped_method(n, s, "std")
-        self._walk_dispatch[exp.StddevPop] = lambda n, s: self.walk_mapped_method(n, s, "std", "unbiased=False")
-        self._walk_dispatch[exp.StddevSamp] = lambda n, s: self.walk_mapped_method(n, s, "std")
+        self._walk_dispatch[exp.Min] = lambda n, s: self.walk_group_agg(n, s, "min", prefix="min")
+        self._walk_dispatch[exp.Max] = lambda n, s: self.walk_group_agg(n, s, "max", prefix="max")
+        self._walk_dispatch[exp.Count] = lambda n, s: self.walk_group_agg(n, s, "count", prefix="cnt")
+        self._walk_dispatch[exp.Stddev] = lambda n, s: self.walk_group_agg(n, s, "std", prefix="std")
+        self._walk_dispatch[exp.StddevPop] = lambda n, s: self.walk_group_agg(n, s, "std", extra_args="unbiased=False", prefix="std")
+        self._walk_dispatch[exp.StddevSamp] = lambda n, s: self.walk_group_agg(n, s, "std", prefix="std")
         self._walk_dispatch[exp.Variance] = lambda n, s: self.walk_mapped_method(n, s, "var")
         self._walk_dispatch[exp.VariancePop] = lambda n, s: self.walk_mapped_method(n, s, "var", "unbiased=False")
         self._walk_dispatch[exp.ArraySum] = lambda n, s: self.walk_mapped_method(n, s, "sum")
@@ -160,10 +174,13 @@ class SQLGlotPPTranspiler:
         self._walk_dispatch[exp.Pi] = lambda n, s: self.walk_mapped_constant("3.141592653589793")
         self._walk_dispatch[exp.Rand] = lambda n, s: self.walk_mapped_constant("torch.rand(1).item()")
 
-        # Quantiles / Percentiles
-        self._walk_dispatch[exp.PercentileCont] = lambda n, s: self.walk_mapped_method(n, s, "quantile")
-        self._walk_dispatch[exp.Quantile] = lambda n, s: self.walk_mapped_binary_custom(type("MockNode", (), {"this": n.this, "expression": n.args.get("quantile")})(), s, "torch.quantile({a}, {b})")
-        self._walk_dispatch[exp.ApproxQuantile] = lambda n, s: self.walk_mapped_binary_custom(type("MockNode", (), {"this": n.this, "expression": n.args.get("quantile")})(), s, "torch.quantile({a}, {b})")
+        # Quantiles / Percentiles / Median
+        self._walk_dispatch[exp.PercentileCont] = lambda n, s: self.walk_quantile_agg(n.this, n.args.get("expression"), s)
+        self._walk_dispatch[exp.PercentileDisc] = lambda n, s: self.walk_quantile_agg(n.this, n.args.get("expression"), s)
+        self._walk_dispatch[exp.Quantile] = lambda n, s: self.walk_quantile_agg(n.this, n.args.get("quantile"), s)
+        self._walk_dispatch[exp.ApproxQuantile] = lambda n, s: self.walk_quantile_agg(n.this, n.args.get("quantile"), s)
+        if hasattr(exp, "Median"):
+            self._walk_dispatch[exp.Median] = lambda n, s: self.walk_quantile_agg(n.this, None, s)
 
         # Regressions & Covariance
         self._walk_dispatch[exp.Corr] = lambda n, s: self.walk_mapped_binary_custom(n, s, "torch.corrcoef(torch.stack([{a}, {b}]))[0, 1]")
@@ -196,6 +213,12 @@ class SQLGlotPPTranspiler:
 
     def walk_mapped_unary(self, node, source_var, func_name):
         inner = self.walk(node.this if hasattr(node, "this") else node, source_var)
+        if source_var == "lambda":
+            if func_name == "torch.abs":
+                return f"abs({inner})"
+            if func_name == "tanh":
+                return f"torch.tanh({inner})"
+            return f"{func_name}({inner})"
         res_var = self.get_unique_id('op')
         self.lines.append(f"{res_var} = {func_name}({inner})")
         return res_var
@@ -203,6 +226,10 @@ class SQLGlotPPTranspiler:
     def walk_mapped_binary(self, node, source_var, func_name):
         a = self.walk(node.this, source_var)
         b = self.walk(node.expression, source_var)
+        if source_var == "lambda":
+            if func_name == "torch.pow":
+                return f"({a} ** {b})"
+            return f"{func_name}({a}, {b})"
         res_var = self.get_unique_id('op')
         self.lines.append(f"{res_var} = {func_name}({a}, {b})")
         return res_var
@@ -227,35 +254,52 @@ class SQLGlotPPTranspiler:
         self.lines.append(f"{res_var} = {val_str}")
         return res_var
 
-    def walk_sum(self, node: exp.Sum, source_var: str) -> str:
+    def walk_group_agg(self, node: exp.Expression, source_var: str, method_name: str, extra_args: str = "", prefix: str = "agg") -> str:
+        """Emit grouped or ungrouped aggregation calls consistently."""
         inner = self.walk(node.this, source_var)
-        res = self.get_unique_id('sum')
+        res = self.get_unique_id(prefix)
         if getattr(self, 'current_group_by', None):
-             self.lines.append(f"{res} = {inner}.groupby({self.current_group_by}).sum()")
+            self.lines.append(f"{res} = {inner}.groupby({self.current_group_by}).{method_name}()")
         else:
-             self.lines.append(f"{res} = {inner}.sum()")
+            args_str = f"({extra_args})" if extra_args else "()"
+            self.lines.append(f"{res} = ({inner}).{method_name}{args_str}")
         return res
 
-    def walk_avg(self, node: exp.Avg, source_var: str) -> str:
-        inner = self.walk(node.this, source_var)
-        res = self.get_unique_id('avg')
+    def walk_quantile_agg(self, target_node: exp.Expression, q_node: exp.Expression, source_var: str) -> str:
+        """Emit grouped or ungrouped quantile/percentile/median calls consistently."""
+        inner = self.walk(target_node, source_var)
+        q_str = self.walk(q_node, source_var) if q_node is not None else "0.5"
+        res = self.get_unique_id("qtl")
         if getattr(self, 'current_group_by', None):
-             self.lines.append(f"{res} = {inner}.groupby({self.current_group_by}).mean()")
+            self.lines.append(f"{res} = {inner}.groupby({self.current_group_by}).quantile({q_str})")
         else:
-             self.lines.append(f"{res} = {inner}.mean()")
+            self.lines.append(f"{res} = ({inner}).quantile({q_str})")
         return res
+
+    def walk_sum(self, node: exp.Sum, source_var: str) -> str:
+        return self.walk_group_agg(node, source_var, "sum", prefix="sum")
+
+    def walk_avg(self, node: exp.Avg, source_var: str) -> str:
+        return self.walk_group_agg(node, source_var, "mean", prefix="avg")
     def get_unique_id(self, prefix="df_var"):
         self._counter += 1
         return f"{prefix}_{self._counter}"
 
     def generate(self, sql: str) -> str:
         import re
-        sql = re.sub(r'([a-zA-Z0-9_])\^([a-zA-Z0-9_])', r'\1_\2', sql)
+        _q_parts = re.split(r"('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")", sql)
+        for _qi in range(0, len(_q_parts), 2):
+            _q_parts[_qi] = re.sub(r'([a-zA-Z0-9_])\^([a-zA-Z0-9_])', r'\1_\2', _q_parts[_qi])
+        sql = "".join(_q_parts)
         ast_list = sqlglot.parse(sql, dialect=UrsinaSQL)
         if not ast_list:
             return self._build_template("", "None")
             
         ast_root = ast_list[0]
+
+        # Phase 2c: Total-Core Lowering (Pure Differentiable Macros & Bounded Recursion)
+        from .total_core_lowering import lower_total_core
+        ast_root = lower_total_core(ast_root, query_str=sql)
 
         # PLAN 28: SEMANTIC RESOLUTION & STATIC SHAPE INFERENCE
         from .shape_inference import ShapeInferenceVisitor, SemanticResolutionVisitor
@@ -265,6 +309,7 @@ class SQLGlotPPTranspiler:
         
         shape_visitor = ShapeInferenceVisitor(self.param_dict, sql)
         shape_visitor.infer(ast_root)
+        self.resolved_param_shapes = shape_visitor.resolved_param_shapes
 
         # PLAN 11 AST LINEAGE TRACKING
         from .lineage import ASTLineageTracker
@@ -308,12 +353,14 @@ class SQLGlotPPTranspiler:
         #    track and compile the CTE representing the loss node (so that it gets minimized during fit).
         # 3. This approach strictly enforces observability: EVERY intermediate step (including loss) 
         #    must be explicitly defined as a standard CTE in the SQL query!
-        is_training = self._config_params.get('model_mode') == "'train'"
-        if is_training:
+        mode_raw = str(self._config_params.get('model_mode', '')).strip().strip("'\"").lower()
+        is_training = mode_raw == 'train'
+        is_compile_only = mode_raw == 'compile'
+        if is_training or is_compile_only:
             loss_id_str = self._config_params.get('loss_id') or self._config_params.get('loss_var_name')
             
             if not loss_id_str or loss_id_str == 'None':
-                raise ValueError("Fatal Error: 'loss_id' is mandatory in the config block when model_mode = 'train'.")
+                raise ValueError("Fatal Error: 'loss_id' is mandatory in the config block when model_mode is 'train' or 'compile'.")
                 
             spec_var = self.get_unique_id("spec")
             model_class_var = self.get_unique_id("ModelClass")
@@ -389,16 +436,66 @@ class SQLGlotPPTranspiler:
                 compile_model_arg = f", compile_model={compile_model}"
             else:
                 compile_model_arg = ""
-            self.lines.append(f"{spec_var} = ps.TrainingSpec(lr={lr}, epochs={epochs}, optimizer={optimizer}, optimizer_args={optimizer_args_str}, batch_size={batch_size}, loss_var_name=actual_loss_id, use_fabric={use_fabric}{compile_model_arg})")
+            opt_lower = str(optimizer).strip().strip("'\"").lower()
+            weight_decay_val = self._config_params.get('weight_decay', None)
+            if weight_decay_val is not None:
+                weight_decay_arg = f", weight_decay={weight_decay_val}"
+            elif opt_lower == 'adamw' and 'weight_decay' not in str(optimizer_args_str):
+                weight_decay_arg = ", weight_decay=1e-4"
+            else:
+                weight_decay_arg = ""
+
+            extra_spec_args = []
+            grad_clip_val = self._config_params.get('grad_clip', None)
+            if grad_clip_val is not None:
+                gc_token = str(grad_clip_val).strip().strip("'\"").lower()
+                if gc_token in ('none', 'null', 'false', 'off', ''):
+                    extra_spec_args.append(", grad_clip=None")
+                else:
+                    gc_float = float(gc_token)
+                    if not (0.0 <= gc_float < float('inf')):
+                        raise ValueError(f"Invalid grad_clip config value: {grad_clip_val!r}")
+                    extra_spec_args.append(f", grad_clip={gc_float}")
+
+            lr_scheduler_val = self._config_params.get('lr_scheduler', None)
+            if lr_scheduler_val is not None:
+                sched_token = str(lr_scheduler_val).strip().strip("'\"").lower()
+                extra_spec_args.append(f", lr_scheduler={sched_token!r}")
+
+            auto_minibatch_val = self._config_params.get('auto_minibatch', None)
+            if auto_minibatch_val is not None:
+                if isinstance(auto_minibatch_val, bool):
+                    amb_flag = auto_minibatch_val
+                else:
+                    amb_flag = str(auto_minibatch_val).strip().strip("'\"").lower() in ('true', '1', 'yes', 'on')
+                extra_spec_args.append(f", auto_minibatch={amb_flag}")
+
+            extra_spec_str = "".join(extra_spec_args)
+            self.lines.append(f"{spec_var} = ps.TrainingSpec(lr={lr}, epochs={epochs}, optimizer={optimizer}, optimizer_args={optimizer_args_str}, batch_size={batch_size}, loss_var_name=actual_loss_id, use_fabric={use_fabric}{compile_model_arg}{weight_decay_arg}{extra_spec_str})")
             auto_scale_val = self._config_params.get('auto_scale', None)
             if auto_scale_val is not None:
                 auto_scale = False if str(auto_scale_val).lower() in ('false', '0', "'false'", '"false"') else True
                 auto_scale_arg = f", auto_scale={auto_scale}"
             else:
                 auto_scale_arg = ""
-            self.lines.append(f"{model_class_var} = ps.pytorch_compile({result_var}, classtype='classifier', loss_var_name=actual_loss_id{auto_scale_arg})")
+            weight_norm_val = self._config_params.get('weight_norm', None)
+            if weight_norm_val is not None:
+                weight_norm = False if str(weight_norm_val).lower() in ('false', '0', "'false'", '"false"') else True
+                weight_norm_arg = f", weight_norm={weight_norm}"
+            elif opt_lower == 'adamw':
+                weight_norm_arg = ", weight_norm=False"
+            else:
+                weight_norm_arg = ""
+            class_weight_val = self._config_params.get('class_weight', None)
+            if class_weight_val is not None:
+                cw_str = str(class_weight_val).strip().strip("'\"").lower()
+                class_weight_arg = f", class_weight={cw_str!r}"
+            else:
+                class_weight_arg = ""
+            self.lines.append(f"{model_class_var} = ps.pytorch_compile({result_var}, classtype='classifier', loss_var_name=actual_loss_id{auto_scale_arg}{weight_norm_arg}{class_weight_arg})")
             self.lines.append(f"{model_instance_var} = {model_class_var}(init_data=ctx.hash_table, training_spec={spec_var})")
-            self.lines.append(f"{model_instance_var}.fit(None, None)")
+            if is_training:
+                self.lines.append(f"{model_instance_var}.fit(None, None)")
             
             result_var = model_instance_var
         
@@ -420,6 +517,12 @@ class SQLGlotPPTranspiler:
             return self.walk_optimized_table(node, source_var)
         elif getattr(node, "__class__", None) and node.__class__.__name__ == "DotJoin":
             return self.walk_dot_join(node, source_var)
+        elif getattr(node, "__class__", None) and node.__class__.__name__ == "SoftJoin":
+            return self.walk_soft_join(node, source_var)
+        elif getattr(node, "__class__", None) and node.__class__.__name__ == "SoftIf":
+            return self.walk_soft_if(node, source_var)
+        elif getattr(node, "__class__", None) and node.__class__.__name__ == "SoftCase":
+            return self.walk_soft_case(node, source_var)
             
         raise ValueError(f"Unknown AST node type: {type(node)} ({repr(node)})")
 
@@ -442,12 +545,26 @@ class SQLGlotPPTranspiler:
 
     def walk_window(self, node, source_var):
         if isinstance(node.this, exp.Anonymous):
-            func_name = node.this.this
-            fn_meta = self.param_dict.get(func_name) or self.param_dict.get(func_name.lower()) or self.param_dict.get(func_name.upper())
+            raw_func_name = node.this.this
+            resolved_func_name = None
+            for k in (raw_func_name, str(raw_func_name).lower(), str(raw_func_name).upper()):
+                if k in self.param_dict:
+                    resolved_func_name = k
+                    break
+            if not resolved_func_name and hasattr(self.param_dict.get('_sql_ctx'), 'functions'):
+                ctx_funcs = self.param_dict['_sql_ctx'].functions
+                for k in (raw_func_name, str(raw_func_name).lower(), str(raw_func_name).upper()):
+                    if k in ctx_funcs:
+                        resolved_func_name = k
+                        break
+            effective_func = resolved_func_name if resolved_func_name else raw_func_name
+            fn_meta = self.param_dict.get(effective_func)
+            if fn_meta is None and hasattr(self.param_dict.get('_sql_ctx'), 'functions'):
+                fn_meta = self.param_dict['_sql_ctx'].functions.get(effective_func)
             if getattr(fn_meta, 'udf_type', None) == 'udwf':
                 args = [self.walk(a, source_var) for a in node.this.expressions]
                 res = self.get_unique_id('udwf')
-                self.lines.append(f"{res} = {func_name}({', '.join(args)})")
+                self.lines.append(f"{res} = {effective_func}({', '.join(args)})")
                 return res
                 
         inner = self.walk(node.this, source_var)
@@ -478,10 +595,15 @@ class SQLGlotPPTranspiler:
         op = "&" if isinstance(node, exp.And) else "|"
         a = self.walk(node.this, source_var)
         b = self.walk(node.expression, source_var)
-        if op == "&":
-            return f"({a}.fuzzy_and({b}))"
-        else:
-            return f"({a}.fuzzy_or({b}))"
+        mode = (
+            self._get_fol_logic_mode()
+            if "logic_mode" in getattr(self, "_config_params", {})
+            else "GODEL"
+        )
+        op_name = f"FOL_AND_{mode}" if op == "&" else f"FOL_OR_{mode}"
+        res = self.get_unique_id("and" if op == "&" else "or")
+        self.lines.append(f"{res} = _ops.dispatch_fol_binary('{op_name}', {a}, {b})")
+        return res
 
     def walk_fuzzy_and(self, node, source_var):
         a = self.walk(node.this, source_var)
@@ -499,6 +621,11 @@ class SQLGlotPPTranspiler:
 
     def walk_not(self, node, source_var):
         inner = node.this
+        if isinstance(inner, exp.Is) and isinstance(inner.expression, exp.Null):
+            this_var = self.walk(inner.this, source_var)
+            res = self.get_unique_id('is_not_null')
+            self.lines.append(f"{res} = {this_var}.is_not_null()")
+            return res
         if isinstance(inner, (exp.Like, exp.ILike, exp.RegexpLike, exp.RegexpILike)):
             this_var = self.walk(inner.this, source_var)
             pattern = self.walk(inner.expression, source_var)
@@ -524,7 +651,29 @@ class SQLGlotPPTranspiler:
         a = self.walk(node.this, source_var)
         if source_var == "lambda": return f"(not {a})"
         res = self.get_unique_id('not')
-        self.lines.append(f"{res} = {a}.fuzzy_not()")
+        self.lines.append(f"{res} = _ops.dispatch_fol_unary('FOL_NOT', {a})")
+        return res
+
+    def _is_three_valued_null(self) -> bool:
+        raw = str(getattr(self, "_config_params", {}).get("three_valued_null", "False")).strip().strip("'\"").lower()
+        return raw in ("true", "1", "yes", "on")
+
+    def walk_not_true(self, node: NotTrue, source_var=None):
+        a = self.walk(node.this, source_var)
+        if source_var == "lambda":
+            return f"(not {a})"
+        tvl = self._is_three_valued_null()
+        res = self.get_unique_id('nt')
+        self.lines.append(f"{res} = _ops.dispatch_fol_not_true({a}, three_valued_null={tvl})")
+        return res
+
+    def walk_not_false(self, node: NotFalse, source_var=None):
+        a = self.walk(node.this, source_var)
+        if source_var == "lambda":
+            return f"({a})"
+        tvl = self._is_three_valued_null()
+        res = self.get_unique_id('nf')
+        self.lines.append(f"{res} = _ops.dispatch_fol_not_false({a}, three_valued_null={tvl})")
         return res
         
     def walk_bitwise_xor(self, node, source_var):
@@ -598,17 +747,15 @@ class SQLGlotPPTranspiler:
 
     def walk_array(self, node: exp.Array, source_var: str) -> str:
         """Handles [col1, col2, ...] syntax for multi-column selection or array generation."""
-        cols = []
-        is_all_columns = True
-        for e in node.expressions:
-            if isinstance(e, exp.Column):
-                cols.append(f"'{e.name}'")
-            else:
-                is_all_columns = False
-                cols.append(self.walk(e, source_var))
-            
-        if is_all_columns and source_var and source_var not in ["None", "lambda"]:
-             return f"{source_var}[[{', '.join(cols)}]]"
+        is_all_unqualified_columns = all(
+            isinstance(e, exp.Column) and not e.args.get("table")
+            for e in node.expressions
+        )
+        if is_all_unqualified_columns and source_var and source_var not in ["None", "lambda"]:
+            cols = [f"'{e.name}'" for e in node.expressions]
+            return f"{source_var}[[{', '.join(cols)}]]"
+
+        cols = [self.walk(e, source_var) for e in node.expressions]
         return f"symbolic_cat([{', '.join(cols)}], dim=1)"
 
     def walk_dot(self, node: exp.Dot, source_var: str) -> str:
@@ -649,13 +796,18 @@ class SQLGlotPPTranspiler:
                   if from_node.this.alias:
                        self.source_tables.add(from_node.this.alias)
              
+        prev_select_node = getattr(self, '_active_select_node', None)
+        self._active_select_node = node
         joins = node.args.get("joins", [])
-        for join in joins:
-             source_var = self.walk(join, source_var)
+        try:
+            for join in joins:
+                 source_var = self.walk(join, source_var)
+        finally:
+            self._active_select_node = prev_select_node
         
+        prev_soft_weight_var = getattr(self, 'soft_weight_var', None)
         where = node.args.get("where")
         if where:
-             condition = self.walk(where.this, source_var)
              prev_source = source_var
              if prev_source == "None":
                  cols = list(where.this.find_all(exp.Column))
@@ -663,9 +815,19 @@ class SQLGlotPPTranspiler:
                      t_name = cols[0].args.get("table").name if cols[0].args.get("table") else cols[0].name
                      if t_name:
                          prev_source = self.table_map.get(t_name, t_name)
-                         
-             source_var = self.get_unique_id("df")
-             self.lines.append(f"{source_var} = {prev_source}[{condition}]")
+             if isinstance(where, SoftWhere) or (getattr(where, "__class__", None) and where.__class__.__name__ == "SoftWhere"):
+                 gate_var = self._to_soft_prob(where.this, prev_source if source_var == "None" else source_var)
+                 self.soft_weight_var = gate_var
+                 grp_node = node.args.get("group")
+                 preserve_cols = sorted({c.name for c in grp_node.find_all(exp.Column)}) if grp_node else []
+                 preserve_arg = f", preserve_cols={repr(preserve_cols)}" if preserve_cols else ""
+                 if prev_source != "None":
+                     source_var = self.get_unique_id("df")
+                     self.lines.append(f"{source_var} = {prev_source}.soft_filter({gate_var}{preserve_arg})")
+             else:
+                 condition = self.walk(where.this, source_var)
+                 source_var = self.get_unique_id("df")
+                 self.lines.append(f"{source_var} = {prev_source}[{condition}]")
 
         group = node.args.get("group")
         prev_group_by = self.current_group_by
@@ -689,12 +851,17 @@ class SQLGlotPPTranspiler:
             
         self.current_group_by = prev_group_by
 
-        if len(col_vars) == 1 and col_vars[0] == source_var:
-             res_var = source_var
+        is_passthrough_domain_op = (
+            len(node.expressions) == 1
+            and isinstance(node.expressions[0], exp.Anonymous)
+            and str(node.expressions[0].this).strip().upper() in ("FOL_ASSERT_DOMAIN", "FOL_FILTER_DOMAIN", "FOL_QUANT_PAIRS")
+        )
+        if len(col_vars) == 1 and (col_vars[0] == source_var or is_passthrough_domain_op):
+             res_var = col_vars[0]
         else:
              res_var = self.get_unique_id("res")
              data_dict_str = ", ".join([f"'{name}': {var}" for name, var in zip(col_names, col_vars)])
-             self.lines.append(f"{res_var} = DataFrame(data={{{data_dict_str}}}, ctx=ctx)")
+             self.lines.append(f"{res_var} = build_select_df({{{data_dict_str}}}, ctx)")
 
         having = node.args.get("having")
         if having:
@@ -759,6 +926,7 @@ class SQLGlotPPTranspiler:
              res_var = self.get_unique_id("res")
              self.lines.append(f"{res_var} = {prev_res}.tail({n})")
              
+        self.soft_weight_var = prev_soft_weight_var
         return res_var
 
     def walk_table(self, node: exp.Table, source_var=None):
@@ -824,12 +992,15 @@ class SQLGlotPPTranspiler:
                  self.walk_with_parameters(param)
             elif param.__class__.__name__ == "SingleParameter":
                  self.walk_single_parameter(param)
+            elif param.__class__.__name__ == "FuzzySetCTE":
+                 self.walk_fuzzysetcte(param, source_var)
                  
         for cte in node.expressions:
             if isinstance(cte, exp.CTE):
                 cte_res = self.walk(cte.this, source_var)
                 self.lines.append(f"{cte.alias} = {cte_res}")
                 self.cte_names.add(cte.alias)
+                self.table_map[cte.alias] = cte.alias
 
     def walk_single_parameter(self, node: SingleParameter):
         """Transpiles WITH PARAMETER <name> [alias] AS (<query>)."""
@@ -856,9 +1027,17 @@ class SQLGlotPPTranspiler:
         optimized = node.args.get("optimized", False)
         inplace = node.args.get("inplace", False)
         
+        from .auto_shape import is_auto_dim_expr
+        from .shape_inference import UrsinasCompilerError, get_node_span
+
+        resolved_shape = self.resolved_param_shapes.get((p_name, alias))
+        if resolved_shape is None:
+            resolved_shape = self.resolved_param_shapes.get(("p", alias))
+
         tensor_func = node.this
         args = []
         kwargs = {}
+        dim_idx = 0
         for expr in tensor_func.expressions:
              if isinstance(expr, exp.EQ):
                   k = expr.this.name if hasattr(expr.this, 'name') else expr.this.this.this
@@ -866,6 +1045,16 @@ class SQLGlotPPTranspiler:
                   kwargs[k] = v
              elif isinstance(expr, exp.Literal):
                   args.append(str(expr.this))
+                  dim_idx += 1
+             elif is_auto_dim_expr(expr):
+                  if resolved_shape is None or dim_idx >= len(resolved_shape):
+                      l, s, e = get_node_span(node)
+                      raise UrsinasCompilerError(
+                          f"Cannot infer 'auto' dimension {dim_idx} of parameter '{p_name}.{alias}'.",
+                          None, l, s, e
+                      )
+                  args.append(str(resolved_shape[dim_idx]))
+                  dim_idx += 1
         
         args_str = ", ".join(args)
         
@@ -988,13 +1177,20 @@ class SQLGlotPPTranspiler:
         return res_var
 
     def walk_subquery(self, node: exp.Subquery, source_var=None):
-        return self.walk(node.this, source_var)
+        saved_table_map = dict(self.table_map)
+        try:
+            return self.walk(node.this, source_var)
+        finally:
+            self.table_map = saved_table_map
 
     def walk_union(self, node: exp.Union, source_var=None):
         left_var = self.walk(node.left, source_var)
         right_var = self.walk(node.right, source_var)
         res_var = self.get_unique_id("df_union")
-        self.lines.append(f"{res_var} = {left_var}.union({right_var})")
+        if node.args.get("distinct", False):
+            self.lines.append(f"{res_var} = {left_var}.union({right_var}).distinct()")
+        else:
+            self.lines.append(f"{res_var} = {left_var}.union({right_var})")
         return res_var
 
     def walk_except(self, node: exp.Except, source_var=None):
@@ -1008,49 +1204,89 @@ class SQLGlotPPTranspiler:
         right_table = node.this
         right_table_var = self.walk(right_table, source_var)
         on_node = node.args.get("on")
-        
-        left_on = []
-        right_on = []
-        
-        is_pure_eq = True
-        if on_node:
-             if isinstance(on_node, exp.EQ):
-                  pass
-             elif isinstance(on_node, exp.And):
-                  for part in on_node.expressions:
-                       if not isinstance(part, exp.EQ):
-                            is_pure_eq = False
-                            break
-             else:
-                  is_pure_eq = False
+
+        def _collect_eq_conjuncts(expr):
+            while isinstance(expr, exp.Paren):
+                expr = expr.this
+            if isinstance(expr, exp.EQ):
+                return [expr]
+            if isinstance(expr, exp.And):
+                lhs = _collect_eq_conjuncts(expr.left)
+                rhs = _collect_eq_conjuncts(expr.right)
+                if lhs is None or rhs is None:
+                    return None
+                return lhs + rhs
+            return None
+
+        eq_parts = _collect_eq_conjuncts(on_node) if on_node is not None else None
+        is_pure_eq = bool(eq_parts)
+
+        method = (node.args.get("method") or "").upper()
+        if method in ("ANTI_OUTER", "EXCLUSIVE"):
+            how = "anti_outer"
         else:
-             is_pure_eq = False
-             
-        if is_pure_eq and on_node:
-             if isinstance(on_node, exp.EQ):
-                  left_on.append(on_node.left.name if hasattr(on_node.left, "name") else self.walk(on_node.left, source_var))
-                  right_on.append(on_node.right.name if hasattr(on_node.right, "name") else self.walk(on_node.right, source_var))
-             elif isinstance(on_node, exp.And):
-                  for part in on_node.find_all(exp.EQ):
-                       left_on.append(part.left.name if hasattr(part.left, "name") else self.walk(part.left, source_var))
-                       right_on.append(part.right.name if hasattr(part.right, "name") else self.walk(part.right, source_var))
-        
-        how = (node.args.get("side") or node.args.get("kind") or "inner").lower()
-        if how == "full":
-            how = "outer"
+            side = (node.args.get("side") or "").lower()
+            kind = (node.args.get("kind") or "").lower()
+            if kind == "outer" and not side:
+                raise ValueError(
+                    "Bare OUTER JOIN is ambiguous; use LEFT OUTER JOIN, RIGHT OUTER JOIN, FULL OUTER JOIN, ANTI OUTER JOIN, or EXCLUSIVE JOIN."
+                )
+            how = side or kind or "inner"
+            if how == "full":
+                how = "outer"
+        right_alias = ""
+        if isinstance(right_table, exp.Table):
+            right_alias = right_table.alias or right_table.name
+        elif node.args.get("alias"):
+            right_alias = node.args["alias"].name
+
+        right_ref_names = set()
+        if right_alias:
+            right_ref_names.add(right_alias)
+        if isinstance(right_table, exp.Table) and right_table.name and not right_table.alias:
+            right_ref_names.add(right_table.name)
+
+        def _refs_right(expr):
+            tbls = {c.table for c in expr.find_all(exp.Column) if c.table}
+            return bool(tbls) and bool(right_ref_names) and tbls.issubset(right_ref_names)
+
+        suffix_arg = f", suffixes=('', '_{right_alias}')" if right_alias else ""
         res_var = self.get_unique_id("df")
-        
-        if is_pure_eq and on_node:
-             l_on_str = repr(left_on)
-             r_on_str = repr(right_on)
-             self.lines.append(f"{res_var} = {source_var}.merge({right_table_var}, how='{how}', left_on={l_on_str}, right_on={r_on_str})")
+
+        if how == "inner" and is_pure_eq and on_node is not None and bool(node.args.get("fol_exact_m2m")):
+            l_key_exprs = []
+            r_key_exprs = []
+            for part in eq_parts:
+                if _refs_right(part.left) and not _refs_right(part.right):
+                    l_expr, r_expr = part.right, part.left
+                else:
+                    l_expr, r_expr = part.left, part.right
+                l_key_exprs.append(self.walk(l_expr, source_var))
+                r_key_exprs.append(self.walk(r_expr, right_table_var))
+            keys_arg = ", ".join(l_key_exprs + r_key_exprs)
+            self.lines.append(
+                f"{res_var} = _ops.dispatch_fol_inner_join({source_var}, {right_table_var}, {repr(right_alias)}, {keys_arg})"
+            )
+        elif is_pure_eq and on_node is not None:
+            left_on = []
+            right_on = []
+            for part in eq_parts:
+                if _refs_right(part.left) and not _refs_right(part.right):
+                    l_expr, r_expr = part.right, part.left
+                else:
+                    l_expr, r_expr = part.left, part.right
+                left_on.append(l_expr.name if hasattr(l_expr, "name") else self.walk(l_expr, source_var))
+                right_on.append(r_expr.name if hasattr(r_expr, "name") else self.walk(r_expr, right_table_var))
+            l_on_str = repr(left_on)
+            r_on_str = repr(right_on)
+            self.lines.append(f"{res_var} = {source_var}.merge({right_table_var}, how='{how}', left_on={l_on_str}, right_on={r_on_str}{suffix_arg})")
         else:
-             self.lines.append(f"{res_var} = {source_var}.merge({right_table_var}, how='{how}', left_on=[], right_on=[])")
-             if on_node:
-                  condition_var = self.walk(on_node, source_var=res_var)
-                  res_var_filtered = self.get_unique_id("df")
-                  self.lines.append(f"{res_var_filtered} = {res_var}.filter_rows({condition_var})")
-                  res_var = res_var_filtered
+            self.lines.append(f"{res_var} = {source_var}.merge({right_table_var}, how='{how}', left_on=[], right_on=[]{suffix_arg})")
+            if on_node:
+                condition_var = self.walk(on_node, source_var=res_var)
+                res_var_filtered = self.get_unique_id("df")
+                self.lines.append(f"{res_var_filtered} = {res_var}.filter_rows({condition_var})")
+                res_var = res_var_filtered
         
         # UPDATE SOURCE TABLES
         if isinstance(right_table, exp.Table):
@@ -1066,36 +1302,347 @@ class SQLGlotPPTranspiler:
              
         return res_var
 
+    @staticmethod
+    def _is_static_num_literal(n) -> bool:
+        while isinstance(n, (exp.Paren, exp.Neg)):
+            n = n.this
+        return isinstance(n, exp.Literal) and not n.is_string
+
+    def _extract_soft_norm_args(self, node, source_var=None):
+        raw_norm = node.args.get("norm")
+        raw_str = (raw_norm.name if hasattr(raw_norm, "name") else str(raw_norm or "entmax15")).lower()
+        norm_map = {
+            "1.5entmax": "entmax15",
+            "entmax": "entmax15",
+            "entmax15": "entmax15",
+            "softmax": "softmax",
+            "quadratic_attention": "softmax",
+            "elastic": "entmax_elastic",
+            "entmax_elastic": "entmax_elastic",
+            "elastic_entmax": "entmax_elastic",
+        }
+        norm_name = norm_map.get(raw_str, raw_str)
+        coeff_node = node.args.get("coeff")
+        if coeff_node is None:
+            return norm_name, "None", "False"
+        is_theta = "False" if self._is_static_num_literal(coeff_node) else "True"
+        alpha_expr = self.walk(coeff_node, source_var)
+        return norm_name, alpha_expr, is_theta
+
+    def _to_soft_margin(self, expr, source_var=None) -> str:
+        while isinstance(expr, exp.Paren):
+            expr = expr.this
+        if isinstance(expr, (exp.GT, exp.GTE)):
+            l_v = self.walk(expr.this, source_var)
+            r_v = self.walk(expr.expression, source_var)
+            return f"({l_v} - {r_v})"
+        if isinstance(expr, (exp.LT, exp.LTE)):
+            l_v = self.walk(expr.this, source_var)
+            r_v = self.walk(expr.expression, source_var)
+            return f"({r_v} - {l_v})"
+        if isinstance(expr, (exp.EQ, exp.NEQ)):
+            l_v = self.walk(expr.this, source_var)
+            r_v = self.walk(expr.expression, source_var)
+            d_var = self.get_unique_id("sdiff")
+            self.lines.append(f"{d_var} = ({l_v} - {r_v})")
+            if isinstance(expr, exp.EQ):
+                return f"(0.0 - ({d_var} * {d_var}))"
+            return f"({d_var} * {d_var})"
+        if isinstance(expr, exp.And):
+            l_m = self._to_soft_margin(expr.this, source_var)
+            r_m = self._to_soft_margin(expr.expression, source_var)
+            return f"soft_min({l_m}, {r_m})"
+        if isinstance(expr, exp.Or):
+            l_m = self._to_soft_margin(expr.this, source_var)
+            r_m = self._to_soft_margin(expr.expression, source_var)
+            return f"soft_max({l_m}, {r_m})"
+        if isinstance(expr, exp.Not):
+            inner_m = self._to_soft_margin(expr.this, source_var)
+            return f"(0.0 - ({inner_m}))"
+        if isinstance(expr, exp.Boolean):
+            return "10.0" if expr.this else "-10.0"
+        return self.walk(expr, source_var)
+
+    def _to_soft_prob(self, expr, source_var=None) -> str:
+        while isinstance(expr, exp.Paren):
+            expr = expr.this
+        if isinstance(expr, exp.And):
+            l_p = self._to_soft_prob(expr.this, source_var)
+            r_p = self._to_soft_prob(expr.expression, source_var)
+            return f"(({l_p}) * ({r_p}))"
+        if isinstance(expr, exp.Or):
+            pl = self.get_unique_id("sprob_l")
+            pr = self.get_unique_id("sprob_r")
+            self.lines.append(f"{pl} = {self._to_soft_prob(expr.this, source_var)}")
+            self.lines.append(f"{pr} = {self._to_soft_prob(expr.expression, source_var)}")
+            return f"(({pl}) + ({pr}) - (({pl}) * ({pr})))"
+        if isinstance(expr, exp.Not):
+            inner_p = self._to_soft_prob(expr.this, source_var)
+            return f"(1.0 - ({inner_p}))"
+        if isinstance(expr, exp.Boolean):
+            return "1.0" if expr.this else "0.0"
+        margin_v = self._to_soft_margin(expr, source_var)
+        return f"sigmoid({margin_v})"
+
+    def walk_soft_join(self, node: SoftJoin, source_var=None):
+        norm_name, alpha_expr, is_theta_flag = self._extract_soft_norm_args(node, source_var)
+        right_table = node.this
+        right_table_var = self.walk(right_table, source_var)
+        right_alias = ""
+        right_names = set()
+        if isinstance(right_table, exp.Table):
+            right_alias = right_table.alias or right_table.name
+            if right_table.alias:
+                right_names.add(right_table.alias.lower())
+            elif right_table.name:
+                right_names.add(right_table.name.lower())
+        elif node.args.get("alias"):
+            right_alias = node.args["alias"].name
+            right_names.add(right_alias.lower())
+
+        def _refs_right_only(sub_expr) -> bool:
+            cols = list(sub_expr.find_all(exp.Column))
+            if not cols or not right_names:
+                return False
+            return all(
+                bool(c.args.get("table")) and c.args["table"].name.lower() in right_names
+                for c in cols
+            )
+
+        on_node = node.args.get("on")
+        if on_node is None:
+            raise ValueError(
+                "SOFT JOIN requires an ON condition (e.g., ON a.emb = b.emb, ON similarity(a.emb, b.emb), or ON cosine_similarity(a.emb, b.emb))."
+            )
+        while isinstance(on_node, exp.Paren):
+            on_node = on_node.this
+
+        flat_on = list(on_node.flatten()) if isinstance(on_node, exp.And) else [on_node]
+        if all(isinstance(part, exp.EQ) for part in flat_on):
+            l_vars = []
+            r_vars = []
+            for part in flat_on:
+                l_n, r_n = part.this, part.expression
+                if _refs_right_only(l_n) and not _refs_right_only(r_n):
+                    l_n, r_n = r_n, l_n
+                l_vars.append(self.walk(l_n, source_var))
+                r_vars.append(self.walk(r_n, right_table_var))
+            l_keys_var = l_vars[0] if len(l_vars) == 1 else f"symbolic_cat([{', '.join(l_vars)}], dim=1)"
+            r_keys_var = r_vars[0] if len(r_vars) == 1 else f"symbolic_cat([{', '.join(r_vars)}], dim=1)"
+            metric = "neg_l2_sq"
+        elif isinstance(on_node, exp.Anonymous) and on_node.this.lower() in ("similarity", "cosine_similarity"):
+            fn_args = list(on_node.expressions or [])
+            if len(fn_args) != 2:
+                raise ValueError(f"SOFT JOIN ON {on_node.this}(...) expects 2 arguments, got {len(fn_args)}")
+            l_n, r_n = fn_args[0], fn_args[1]
+            if _refs_right_only(l_n) and not _refs_right_only(r_n):
+                l_n, r_n = r_n, l_n
+            l_keys_var = self.walk(l_n, source_var)
+            r_keys_var = self.walk(r_n, right_table_var)
+            metric = "dot" if on_node.this.lower() == "similarity" else "cosine"
+        else:
+            l_keys_var = self.walk(on_node, source_var)
+            r_keys_var = "None"
+            metric = "precomputed"
+
+        raw_norm = node.args.get("norm")
+        raw_norm_str = (raw_norm.name if hasattr(raw_norm, "name") else str(raw_norm or "entmax15")).lower()
+        scale_by_dk = (raw_norm_str == "quadratic_attention")
+        select_node = getattr(self, "_active_select_node", None)
+        score_alias_node = node.args.get("score_alias")
+        score_col_name = score_alias_node.name if score_alias_node is not None else None
+        expose_score = score_col_name is not None
+        blend_right = not expose_score
+        if not expose_score and select_node is not None:
+            proj_nodes = list(select_node.expressions or [])
+            for extra_key in ("where", "group", "having", "order"):
+                extra_n = select_node.args.get(extra_key)
+                if extra_n is not None:
+                    proj_nodes.append(extra_n)
+            expose_score = any(
+                c.name.lower() == "__score__"
+                for pn in proj_nodes
+                for c in pn.find_all(exp.Column)
+            )
+            if expose_score:
+                score_col_name = "__score__"
+                blend_right = False
+
+        res_var = self.get_unique_id("df")
+        alias_repr = repr(right_alias) if right_alias else "None"
+        score_col_repr = repr(score_col_name) if score_col_name else "None"
+        self.lines.append(
+            f"{res_var} = {source_var}.soft_merge({right_table_var}, {l_keys_var}, right_keys={r_keys_var}, metric='{metric}', norm='{norm_name}', alpha={alpha_expr}, is_theta={is_theta_flag}, right_alias={alias_repr}, scale_by_dk={scale_by_dk}, expose_score={expose_score}, blend_right={blend_right}, score_col={score_col_repr})"
+        )
+        if isinstance(right_table, exp.Table):
+            self.source_tables.add(right_table.name)
+            if right_table.alias:
+                self.source_tables.add(right_table.alias)
+        alias = node.args.get("alias")
+        if alias:
+            alias_name = alias.name
+            self.lines.append(f"{res_var} = ({res_var}).rename('{alias_name}')")
+            self.source_tables.add(alias_name)
+        return res_var
+
+    def walk_soft_if(self, node: SoftIf, source_var=None):
+        prob_var = self._to_soft_prob(node.this, source_var)
+        t_var = self.walk(node.args.get("true"), source_var)
+        f_node = node.args.get("false")
+        f_var = self.walk(f_node, source_var) if f_node is not None else "0.0"
+        res_var = self.get_unique_id("sif")
+        self.lines.append(f"{res_var} = soft_if_blend({prob_var}, {t_var}, {f_var}, is_margin=False)")
+        return res_var
+
+    def walk_soft_case(self, node: SoftCase, source_var=None):
+        norm_name, alpha_expr, is_theta_flag = self._extract_soft_norm_args(node, source_var)
+        cond_vars = []
+        val_vars = []
+        for w in node.args.get("ifs") or []:
+            cond_vars.append(self._to_soft_margin(w.this, source_var))
+            val_vars.append(self.walk(w.args.get("true"), source_var))
+        default_node = node.args.get("default")
+        if default_node is not None:
+            cond_vars.append("0.0")
+            val_vars.append(self.walk(default_node, source_var))
+        elif len(cond_vars) == 1:
+            cond_vars.append("0.0")
+            val_vars.append("0.0")
+        res_var = self.get_unique_id("scase")
+        self.lines.append(
+            f"{res_var} = soft_case_blend([{', '.join(cond_vars)}], [{', '.join(val_vars)}], norm='{norm_name}', alpha={alpha_expr}, is_theta={is_theta_flag})"
+        )
+        return res_var
+
     def walk_anonymous(self, node: exp.Anonymous, source_var: str) -> str:
         """Transpiles anonymous function calls, delegating to plugin registry if a custom op is registered."""
         func_name = node.this
+        if str(func_name).upper() in (
+            "FOL_TUPLE_IN",
+            "FOL_EXISTS_CMP",
+            "FOL_NON_EMPTY",
+            "FOL_QUANT_PAIRS",
+            "FOL_QUANT_AGG",
+            "FOL_QUANT_GLOBAL",
+            "FOL_CONST_MASK",
+        ):
+            fn_u = str(func_name).upper()
+
+            def _resolve_tbl_arg(arg_n):
+                if isinstance(arg_n, exp.Table):
+                    if arg_n.name in self.cte_names:
+                        return arg_n.name
+                    if arg_n.name in self.table_map:
+                        return self.table_map[arg_n.name]
+                    return f"get_table('{arg_n.name}')"
+                if arg_n is None or isinstance(arg_n, exp.Star):
+                    return source_var
+                return self.walk(arg_n, source_var)
+
+            arg0 = node.expressions[0] if node.expressions else None
+            rel_var = _resolve_tbl_arg(arg0)
+            if fn_u == "FOL_NON_EMPTY":
+                res = self.get_unique_id('nonempty')
+                self.lines.append(f"{res} = _ops.dispatch_fol_non_empty({rel_var})")
+                return res
+            if fn_u == "FOL_CONST_MASK":
+                flag_arg = self.walk(node.expressions[1], source_var)
+                res = self.get_unique_id('qmask')
+                self.lines.append(f"{res} = _ops.dispatch_fol_const_mask({rel_var}, {flag_arg})")
+                return res
+            if fn_u == "FOL_QUANT_PAIRS":
+                outer_var = rel_var
+                inner_var = _resolve_tbl_arg(node.expressions[1])
+                o_pfx = self.walk(node.expressions[2], source_var)
+                i_pfx = self.walk(node.expressions[3], source_var)
+                ops_spec = self.walk(node.expressions[4], source_var)
+                key_nodes = list(node.expressions[5:] if len(node.expressions) > 5 else [])
+                half = len(key_nodes) // 2
+                o_keys = [self.walk(kn, outer_var) for kn in key_nodes[:half]]
+                i_keys = [self.walk(kn, inner_var) for kn in key_nodes[half:]]
+                all_keys_str = ", ".join(o_keys + i_keys)
+                res = self.get_unique_id('qpairs')
+                if all_keys_str:
+                    self.lines.append(
+                        f"{res} = _ops.dispatch_fol_quant_pairs({outer_var}, {inner_var}, {o_pfx}, {i_pfx}, {ops_spec}, {all_keys_str})"
+                    )
+                else:
+                    self.lines.append(
+                        f"{res} = _ops.dispatch_fol_quant_pairs({outer_var}, {inner_var}, {o_pfx}, {i_pfx}, {ops_spec})"
+                    )
+                return res
+            if fn_u in ("FOL_QUANT_AGG", "FOL_QUANT_GLOBAL"):
+                outer_var = rel_var
+                eval_var = _resolve_tbl_arg(node.expressions[1])
+                rest_args = [self.walk(a, source_var) for a in node.expressions[2:]]
+                disp = "dispatch_fol_quant_agg" if fn_u == "FOL_QUANT_AGG" else "dispatch_fol_quant_global"
+                res = self.get_unique_id('qagg' if fn_u == "FOL_QUANT_AGG" else 'qglob')
+                self.lines.append(f"{res} = _ops.{disp}({outer_var}, {eval_var}, {', '.join(rest_args)})")
+                return res
+            if fn_u == "FOL_EXISTS_CMP":
+                ops_lit = self.walk(node.expressions[1], source_var)
+                cmp_args = [self.walk(a, source_var) for a in node.expressions[2:]]
+                res = self.get_unique_id('excmp')
+                self.lines.append(f"{res} = _ops.dispatch_fol_exists_cmp({rel_var}, {ops_lit}, {', '.join(cmp_args)})")
+                return res
+            rel_args = [self.walk(a, source_var) for a in (node.expressions[1:] if len(node.expressions) > 1 else [])]
+            res = self.get_unique_id('relin')
+            self.lines.append(f"{res} = _ops.dispatch_fol_tuple_in({rel_var}, {', '.join(rel_args)})")
+            return res
+
+        _no_kwarg_eq = str(func_name).upper() in ("FOL_FILTER_DOMAIN", "FOL_ASSERT_DOMAIN", "FOL_DOMAIN_HINGE", "IF")
         args = []
         for a in node.expressions:
-            if isinstance(a, exp.EQ):
+            if isinstance(a, exp.EQ) and not _no_kwarg_eq:
                 k = a.this.name if hasattr(a.this, 'name') else str(a.this)
                 v = self.walk(a.expression, source_var)
                 args.append(f"{k}={v}")
-            elif isinstance(a, exp.Column) and (source_var is None or source_var == "None"):
+            elif isinstance(a, exp.Column) and not a.args.get("table") and (source_var is None or source_var == "None"):
                 args.append(f"get_table('{a.name}')")
             else:
                 args.append(self.walk(a, source_var))
 
         # Phase 9: Handle dynamically registered UDF/UDAF/UDTF
-        fn_meta = self.param_dict.get(func_name) or self.param_dict.get(func_name.lower()) or self.param_dict.get(func_name.upper())
+        resolved_name = None
+        for k in (func_name, str(func_name).lower(), str(func_name).upper()):
+            if k in self.param_dict:
+                resolved_name = k
+                break
+        if not resolved_name and hasattr(self.param_dict.get('_sql_ctx'), 'functions'):
+            ctx_funcs = self.param_dict['_sql_ctx'].functions
+            for k in (func_name, str(func_name).lower(), str(func_name).upper()):
+                if k in ctx_funcs:
+                    resolved_name = k
+                    break
+        effective_func = resolved_name if resolved_name else func_name
+        fn_meta = self.param_dict.get(effective_func)
+        if fn_meta is None and hasattr(self.param_dict.get('_sql_ctx'), 'functions'):
+            fn_meta = self.param_dict['_sql_ctx'].functions.get(effective_func)
         udf_type = getattr(fn_meta, 'udf_type', None)
         if udf_type == 'udtf':
             res = self.get_unique_id('udtf')
-            self.lines.append(f"{res} = _udtf_dispatch('{func_name}', {', '.join(args)})")
+            self.lines.append(f"{res} = _udtf_dispatch('{effective_func}', {', '.join(args)})")
             return res
         elif udf_type in ('udf', 'udaf'):
             res = self.get_unique_id(udf_type)
-            self.lines.append(f"{res} = {func_name}({', '.join(args)})")
+            self.lines.append(f"{res} = {effective_func}({', '.join(args)})")
             return res
+
+        if func_name.upper() in ("PERCENTILE", "QUANTILE", "PERCENTILE_CONT", "PERCENTILE_DISC", "PERCENTILE_APPROX", "APPROX_QUANTILE"):
+            target_arg = node.expressions[0] if node.expressions else None
+            q_arg = node.expressions[1] if len(node.expressions) > 1 else None
+            return self.walk_quantile_agg(target_arg, q_arg, source_var)
+
+        if func_name.upper() == "MEDIAN":
+            target_arg = node.expressions[0] if node.expressions else None
+            return self.walk_quantile_agg(target_arg, None, source_var)
 
         if func_name.upper() == "IF":
             res = self.get_unique_id('if')
             cond, a, b = args
-            self.lines.append(f"{res} = {cond}.case_when([({cond}, {a})], default={b})")
+            cond_var = self.get_unique_id('cond')
+            self.lines.append(f"{cond_var} = {cond}")
+            self.lines.append(f"{res} = _ops.dispatch_fol_if({cond_var}, {a}, {b})")
             return res
 
         if func_name.upper() == "EMBEDOF":
@@ -1108,10 +1655,35 @@ class SQLGlotPPTranspiler:
             self.lines.append(f"{res} = {args[0]}.get_int_tensor()")
             return res
 
+        if func_name.upper() in ("SCALE_VAL", "SCALE_SPREAD", "UNSCALE_VAL", "UNSCALE_SPREAD"):
+            if len(args) != 2:
+                raise ValueError(f"{func_name.upper()}(col, value) requires exactly 2 arguments, got {len(args)}")
+            res = self.get_unique_id('st')
+            self.lines.append(f"{res} = {args[0]}.scale_transform('{func_name.lower()}', {args[1]})")
+            return res
+
         if func_name.upper() == "FEATURES":
             res = self.get_unique_id('fn')
             arg_str = args[0] if args else (source_var if source_var and source_var not in ["None", "lambda"] else "get_table('df_features')")
             self.lines.append(f"{res} = features({arg_str})")
+            return res
+
+        if func_name.upper() == "FOL_ASSERT_DOMAIN":
+            res = self.get_unique_id('domchk')
+            self.lines.append(
+                f"{res} = _ops.dispatch_fol_assert_domain({args[0]}, {args[1]}, {args[2]}, {args[3]}, {args[4]})"
+            )
+            return res
+
+        if func_name.upper() == "FOL_FILTER_DOMAIN":
+            res = self.get_unique_id('domflt')
+            self.lines.append(f"{res} = {args[0]}.filter_rows({args[1]})")
+            return res
+
+        if func_name.upper() == "FOL_DOMAIN_HINGE":
+            res = self.get_unique_id('hinge')
+            w_arg = args[3] if len(args) > 3 else "1.0"
+            self.lines.append(f"{res} = _ops.dispatch_fol_domain_hinge({args[0]}, {args[1]}, {args[2]}, {w_arg})")
             return res
 
         # Symbolic functions provided by the execution template (case-insensitive)
@@ -1174,16 +1746,17 @@ class SQLGlotPPTranspiler:
 
     def _generate_fuzzy_shape(self, shape_node, learnable, source_var):
         func_name = shape_node.name.upper()
-        if func_name in ["TRAPMF", "TRIMF", "GAUSSMF", "GBELL", "SIGMOID"]:
-            func_name = f"pp.{func_name}"
         args = []
         for e in shape_node.expressions:
             if isinstance(e, exp.EQ):
                 args.append(f"{e.this.name}={self.walk(e.expression, source_var)}")
             else:
                 args.append(self.walk(e, source_var))
-        if learnable:
-            args.append("learnable=True")
+        if func_name in ["TRAPMF", "TRIMF", "GAUSSMF", "GBELL", "SIGMOID"]:
+            arg_str = ", ".join(args)
+            if arg_str:
+                return f"param_dict['_sql_ctx'].build_fuzzy_shape('{func_name}', {arg_str})"
+            return f"param_dict['_sql_ctx'].build_fuzzy_shape('{func_name}')"
         return f"{func_name}({', '.join(args)})"
 
     def walk_fuzzysetdef(self, node: FuzzySetDef, source_var: str) -> str:
@@ -1283,7 +1856,7 @@ class SQLGlotPPTranspiler:
         self.lines.append(f"{res_var} = param_dict['_sql_ctx'].evaluate_fuzzy_set({left}, '{set_name}', {table_name_code}, {bindings_code})")
         if negate:
             res_var2 = self.get_unique_id('fuzzy_not')
-            self.lines.append(f"{res_var2} = {res_var}.fuzzy_not()")
+            self.lines.append(f"{res_var2} = _ops.dispatch_fol_unary('FOL_NOT', {res_var})")
             return res_var2
         return res_var
 
@@ -1359,18 +1932,24 @@ class SQLGlotPPTranspiler:
     def walk_fuzzy_is_not(self, node: exp.Expression, source_var: str) -> str:
         return self._walk_fuzzy_match(node, source_var, negate=True)
 
+    def _get_fol_logic_mode(self) -> str:
+        raw = self._config_params.get("logic_mode")
+        return parse_logic_mode(raw).value.upper()
+
     def walk_equivalent(self, node: exp.Expression, source_var: str) -> str:
         target = self.walk(node.expression, source_var)
         base = self.walk(node.this, source_var)
+        op_name = f"FOL_IFF_{self._get_fol_logic_mode()}"
         res_var = self.get_unique_id('equivalent')
-        self.lines.append(f"{res_var} = ({base} == {target})")
+        self.lines.append(f"{res_var} = _ops.dispatch_fol_binary('{op_name}', {base}, {target})")
         return res_var
 
     def walk_implies(self, node: exp.Expression, source_var: str) -> str:
         target = self.walk(node.expression, source_var)
         base = self.walk(node.this, source_var)
+        op_name = f"FOL_IMPLIES_{self._get_fol_logic_mode()}"
         res_var = self.get_unique_id('implies')
-        self.lines.append(f"{res_var} = (~{base} | {target})")
+        self.lines.append(f"{res_var} = _ops.dispatch_fol_binary('{op_name}', {base}, {target})")
         return res_var
 
     def walk_column(self, node: exp.Column, source_var: str) -> str:
@@ -1399,13 +1978,24 @@ class SQLGlotPPTranspiler:
                     return f"{table_var}[..., {start}:{end}]"
             
             # If source_var is active (e.g., after JOIN or WHERE), we try to use it 
-            # to preserve filtering and joins, but fallback to base table if column missing.
+            # to preserve filtering and joins, checking alias-suffixed columns first
+            # to disambiguate self-joins, and fallback to base table if column missing.
+            if table in getattr(self, 'table_map', {}):
+                table_var = self.table_map[table]
+            elif table in getattr(self, 'param_dict', {}):
+                table_var = f"get_table('{table}')"
+            else:
+                table_var = table
             if source_var and source_var not in ["None", "lambda"]:
-                 return f"({source_var}['{node.name}'] if hasattr({source_var}, 'cols') and '{node.name}' in {source_var}.cols else {table}['{node.name}'])"
+                 tbl_suffix = table.lstrip("_") if table.startswith("_fol_") else table
+                 suffixed = f"{node.name}_{tbl_suffix}"
+                 return (
+                     f"({source_var}['{suffixed}'] if hasattr({source_var}, 'cols') and '{suffixed}' in {source_var}.cols "
+                     f"else ({source_var}['{node.name}'] if hasattr({source_var}, 'cols') and '{node.name}' in {source_var}.cols "
+                     f"else {table_var}['{node.name}']))"
+                 )
             
-            if table in self.table_map:
-                table = self.table_map[table]
-            return f"{table}['{node.name}']"
+            return f"{table_var}['{node.name}']"
             
         # Check if it's a known parameter
         if node.name in self.parameter_names:
@@ -1424,6 +2014,12 @@ class SQLGlotPPTranspiler:
                  return getattr(self, 'table_map')[node.name]
              # Otherwise it's an external parameter, so fetch it directly
              return f"get_table('{node.name}')"
+
+        if node.name.lower() == 'soft_weight' and getattr(self, 'soft_weight_var', None):
+             sw_var = self.soft_weight_var
+             if source_var and source_var not in ["None", "lambda"]:
+                  return f"({source_var}['{node.name}'] if hasattr({source_var}, 'cols') and '{node.name}' in {source_var}.cols else {sw_var})"
+             return sw_var
 
         if source_var and source_var not in ["None", "lambda"]:
              return f"{source_var}['{node.name}']"
@@ -1532,8 +2128,45 @@ class SQLGlotPPTranspiler:
         # Strip @pytorch backend suffix if present
         if target_type_str.endswith("@PYTORCH"):
             target_type_str = target_type_str.replace("@PYTORCH", "")
-            
+
+        fol_param = node.to.args.get("fol_param") if hasattr(node.to, "args") else None
+        smooth_cmp_map = {
+            exp.GT: "FOL_SMOOTH_GT",
+            exp.GTE: "FOL_SMOOTH_GTE",
+            exp.LT: "FOL_SMOOTH_LT",
+            exp.LTE: "FOL_SMOOTH_LTE",
+            exp.EQ: "FOL_SMOOTH_EQ",
+            exp.NEQ: "FOL_SMOOTH_NEQ",
+        }
+
+        if target_type_str in ("FUZZY", "FUZZYMV") and fol_param is not None:
+            expr_inner = node.this
+            while isinstance(expr_inner, exp.Paren):
+                expr_inner = expr_inner.this
+            cmp_op = smooth_cmp_map.get(type(expr_inner))
+            if cmp_op is not None:
+                tau_val = float(fol_param)
+                if tau_val <= 0.0:
+                    raise ValueError(f"Smooth comparison temperature tau must be > 0, got {fol_param!r}.")
+                lhs_var = self.walk(expr_inner.left, source_var)
+                rhs_var = self.walk(expr_inner.right, source_var)
+                res_var = self.get_unique_id("cast_smooth")
+                self.lines.append(f"{res_var} = _ops.dispatch_fol_smooth_cmp('{cmp_op}', {lhs_var}, {rhs_var}, {tau_val})")
+                return res_var
+
         inner_var = self.walk(node.this, source_var)
+        if target_type_str == "FUZZY":
+            res_var = self.get_unique_id("cast_fuzzy")
+            self.lines.append(f"{res_var} = _ops.dispatch_fol_cast_fuzzy({inner_var})")
+            return res_var
+        elif target_type_str in ("BOOL", "BOOLEAN"):
+            thr_arg = "None"
+            if fol_param is not None:
+                thr_arg = repr(float(fol_param))
+            res_var = self.get_unique_id("cast_bool")
+            self.lines.append(f"{res_var} = _ops.dispatch_fol_cast_bool({inner_var}, {thr_arg})")
+            return res_var
+
         type_mapping = {
             "FLOAT": "torch.float32",
             "FLOAT16": "torch.float16",
@@ -1548,8 +2181,6 @@ class SQLGlotPPTranspiler:
             "INT32": "torch.int32",
             "INT64": "torch.int64",
             "BIGINT": "torch.int64",
-            "BOOL": "torch.bool",
-            "BOOLEAN": "torch.bool",
             "SHORT": "torch.int16",
             "LONG": "torch.int64",
             "HALF": "torch.float16",
@@ -1568,69 +2199,28 @@ class SQLGlotPPTranspiler:
              self.lines.append(f"{res_var} = {inner_var}.cast_to('{target_type_str}') if hasattr({inner_var}, 'cast_to') else {inner_var}")
              return res_var
 
-        # fallback
-        return self.walk(node.this, source_var)
+        # Fallback: already walked once into inner_var (prevents double-walk!)
+        return inner_var
 
 
-    def walk_case(self, node: exp.Case, source_var=None):
-        cases = []
-        for ifs in node.args.get("ifs", []):
-            cond = self.walk(ifs.this, source_var)
-            true_expr = self.walk(ifs.args.get("true"), source_var)
-            cases.append(f"({cond}, {true_expr})")
-            
-        default_expr = "None"
-        if node.args.get("default"):
-            default_expr = self.walk(node.args.get("default"), source_var)
-            
-        res = self.get_unique_id('case')
-        cond1 = cases[0].split(',')[0][1:]
-        self.lines.append(f"{res} = {cond1}.case_when([{', '.join(cases)}], default={default_expr})")
-        return res
-
-    def walk_if(self, node: exp.If, source_var=None):
-        cond = self.walk(node.this, source_var)
-        true_expr = self.walk(node.args.get("true"), source_var)
-        false_expr = self.walk(node.args.get("false"), source_var)
-        res = self.get_unique_id('if')
-        self.lines.append(f"{res} = {cond}.case_when([({cond}, {true_expr})], default={false_expr})")
-        return res
-
-    def walk_in(self, node: exp.In, source_var=None):
-        this_var = self.walk(node.this, source_var)
-        query = node.args.get("query")
-        if query:
-            query_var = self.walk(query, source_var)
-            res = self.get_unique_id('in')
-            self.lines.append(f"{res} = {this_var}.isin({query_var})")
-            return res
-        exprs = []
-        for e in node.expressions:
-            exprs.append(self.walk(e, source_var))
-        if not exprs:
-            return "False"
-        res = self.get_unique_id('in')
-        
-        chained = f"({this_var} == {exprs[0]})"
-        for ex in exprs[1:]:
-            chained = f"({chained} | ({this_var} == {ex}))"
-            
-        self.lines.append(f"{res} = {this_var}.isin([{', '.join(exprs)}]) if hasattr({this_var}, 'isin') else {chained}")
-        return res
-
-    def walk_between(self, node: exp.Between, source_var=None):
-        this_var = self.walk(node.this, source_var)
-        lower = self.walk(node.args.get("low"), source_var)
-        upper = self.walk(node.args.get("high"), source_var)
-        res = self.get_unique_id('between')
-        self.lines.append(f"{res} = ({this_var} >= {lower}) & ({this_var} <= {upper})")
-        return res
+    def walk_slice(self, node: exp.Slice, source_var=None):
+        start = self.walk(node.this, source_var) if node.this is not None else ""
+        stop = self.walk(node.expression, source_var) if node.expression is not None else ""
+        step_node = node.args.get("step")
+        step = self.walk(step_node, source_var) if step_node is not None else ""
+        return f"{start}:{stop}:{step}" if step else f"{start}:{stop}"
 
     def walk_bracket(self, node: exp.Bracket, source_var=None):
         this_var = self.walk(node.this, source_var)
-        idx = self.walk(node.expressions[0], source_var)
+        exprs = node.expressions or []
+        idx_parts = [self.walk(e, source_var) for e in exprs]
+        idx_str = ", ".join(idx_parts)
+        is_single_slice = len(exprs) == 1 and isinstance(exprs[0], exp.Slice)
+        target_idx = f"..., {idx_str}" if is_single_slice else idx_str
+        if source_var == "lambda":
+            return f"{this_var}[{target_idx}]"
         res = self.get_unique_id('bracket')
-        self.lines.append(f"{res} = {this_var}[..., {idx}] if hasattr({this_var}, 'shape') else {this_var}[{idx}]")
+        self.lines.append(f"{res} = {this_var}[{target_idx}]")
         return res
 
     def walk_struct(self, node: exp.Struct, source_var=None):
@@ -1687,6 +2277,21 @@ class SQLGlotPPTranspiler:
             self.lines.append(f"{res} = {this_var}.{prefix}({pattern})")
         return res
 
+    def walk_with_pattern(self, node: WithPattern, source_var=None):
+        from .fol_domains import validate_safe_regex
+        pat_node = node.expression
+        if isinstance(pat_node, exp.Literal) and pat_node.is_string:
+            validate_safe_regex(str(pat_node.this))
+        this_var = self.walk(node.this, source_var)
+        pattern = self.walk(pat_node, source_var)
+        raw_sens = node.args.get("sensitivity")
+        sens_txt = raw_sens.this if isinstance(raw_sens, exp.Literal) else (raw_sens or "SENSITIVE")
+        sens = str(sens_txt).strip().strip("'\"").upper()
+        case_flag = "False" if sens == "INSENSITIVE" else "True"
+        res = self.get_unique_id('wpat')
+        self.lines.append(f"{res} = {this_var}.regexp_like({pattern}, case_sensitive={case_flag})")
+        return res
+
     def walk_escape(self, node: exp.Escape, source_var=None):
         like_node = node.this
         this_var = self.walk(like_node.this, source_var)
@@ -1699,28 +2304,33 @@ class SQLGlotPPTranspiler:
 
     def walk_case(self, node: exp.Case, source_var=None):
         cases = []
+        first_cond_var = None
         for ifs in node.args.get("ifs", []):
             cond = self.walk(ifs.this, source_var)
+            cond_var = self.get_unique_id('cond')
+            self.lines.append(f"{cond_var} = {cond}")
+            if first_cond_var is None:
+                first_cond_var = cond_var
             true_expr = self.walk(ifs.args.get("true"), source_var)
-            cases.append(f"({cond}, {true_expr})")
+            cases.append(f"({cond_var}, {true_expr})")
             
         default_expr = "None"
-        if node.args.get("default"):
+        if node.args.get("default") is not None:
             default_expr = self.walk(node.args.get("default"), source_var)
             
         res = self.get_unique_id('case')
-        # We need a dataframe to call case_when, so we can use source_var
-        # If source_var is None, we assume cases[0][0] has case_when
-        cond1 = cases[0].split(',')[0][1:]
-        self.lines.append(f"{res} = {cond1}.case_when([{', '.join(cases)}], default={default_expr})")
+        self.lines.append(f"{res} = {first_cond_var}.case_when([{', '.join(cases)}], default={default_expr})")
         return res
 
     def walk_if(self, node: exp.If, source_var=None):
         cond = self.walk(node.this, source_var)
+        cond_var = self.get_unique_id('cond')
+        self.lines.append(f"{cond_var} = {cond}")
         true_expr = self.walk(node.args.get("true"), source_var)
-        false_expr = self.walk(node.args.get("false"), source_var)
+        false_n = node.args.get("false")
+        false_expr = self.walk(false_n, source_var) if false_n is not None else "0.0"
         res = self.get_unique_id('if')
-        self.lines.append(f"{res} = {cond}.case_when([({cond}, {true_expr})], default={false_expr})")
+        self.lines.append(f"{res} = _ops.dispatch_fol_if({cond_var}, {true_expr}, {false_expr})")
         return res
 
     def walk_in(self, node: exp.In, source_var=None):
@@ -1730,7 +2340,7 @@ class SQLGlotPPTranspiler:
             # Subquery IN
             query_var = self.walk(query, source_var)
             res = self.get_unique_id('in')
-            self.lines.append(f"{res} = {this_var}.isin({query_var})")
+            self.lines.append(f"{res} = _ops.dispatch_fol_isin({this_var}, {query_var})")
             return res
         exprs = []
         for e in node.expressions:

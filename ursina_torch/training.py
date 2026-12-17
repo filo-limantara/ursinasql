@@ -26,23 +26,26 @@ try:
 
         class LazyProxy:
 
-            def __init__(self, name):
+            def __init__(self, name, alias=None):
                 self._name = name
+                self._alias = alias
                 self._mod = None
 
             def _load(self):
                 if not self._mod:
-                    self._mod = importlib.import_module(self._name)
+                    self._mod = sys.modules.get(self._name) or importlib.import_module(self._name)
+                    if self._alias:
+                        globals()[self._alias] = self._mod
                 return self._mod
 
             def __getattr__(self, item):
                 return getattr(self._load(), item)
-        torch = LazyProxy('torch')
-        nn = LazyProxy('torch.nn')
-        pd = LazyProxy('pandas')
-        np = LazyProxy('numpy')
-        xxhash = LazyProxy('xxhash')
-        ps = LazyProxy('ursina_torch.ssa')
+        torch = sys.modules.get('torch') or LazyProxy('torch', 'torch')
+        nn = sys.modules.get('torch.nn') or LazyProxy('torch.nn', 'nn')
+        pd = LazyProxy('pandas', 'pd')
+        np = LazyProxy('numpy', 'np')
+        xxhash = LazyProxy('xxhash', 'xxhash')
+        ps = LazyProxy('ursina_torch.ssa', 'ps')
     from typing import Union, List, Optional, Any
     from dataclasses import dataclass, field
     from .normalizers import StableCrossEntropyLoss
@@ -57,6 +60,15 @@ try:
                 if hasattr(init_layer, 'bias'):
                     self.bias = init_layer.bias
 
+    def _enable_dynamo_suppress_errors():
+        try:
+            import torch._dynamo
+            import torch._dynamo.trace_rules as _tr
+            _tr.add("solidthon")
+            torch._dynamo.config.suppress_errors = True
+        except Exception:
+            pass
+
     def setup_inductor_environment() -> bool:
         """
         Cross-platform compiler setup for PyTorch Inductor.
@@ -65,7 +77,10 @@ try:
         """
         import shutil
         if sys.platform in ("linux", "darwin"):
-            return bool(shutil.which("gcc") or shutil.which("g++") or shutil.which("clang") or shutil.which("cc"))
+            has_cc = bool(shutil.which("gcc") or shutil.which("g++") or shutil.which("clang") or shutil.which("cc"))
+            if has_cc:
+                _enable_dynamo_suppress_errors()
+            return has_cc
         elif sys.platform == "win32":
             import subprocess
             from pathlib import Path
@@ -77,6 +92,7 @@ try:
             except Exception:
                 pass
             if shutil.which("cl") and os.environ.get("INCLUDE"):
+                _enable_dynamo_suppress_errors()
                 return True
             known_candidates = [
                 r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
@@ -116,11 +132,7 @@ try:
                             k, v = line.split("=", 1)
                             if k.upper() in ("PATH", "INCLUDE", "LIB", "LIBPATH"):
                                 os.environ[k] = v
-                    try:
-                        import torch._dynamo
-                        torch._dynamo.config.suppress_errors = True
-                    except Exception:
-                        pass
+                    _enable_dynamo_suppress_errors()
                     return True
                 except Exception:
                     pass
@@ -147,9 +159,47 @@ try:
         compile_backend: str = 'inductor'
         compile_mode: str = 'default'
         strict_compile: bool = False
-        grad_clip: float = None
+        grad_clip: float = 1.0
+        lr_scheduler: str = 'cosine'
+        warmup_ratio: float = 0.05
+        min_lr_ratio: float = 0.01
+        auto_minibatch: bool = True
         classtype: str = None
         loss_var_name: str = None
+
+        def __post_init__(self):
+            if self.compile_model:
+                self.compile_model = bool(setup_inductor_environment())
+
+    def _noop_cuda_graph_check():
+        return None
+
+    def _resolve_single_device(accelerator: str, devices, strategy: str):
+        if devices is not None and devices not in (1, '1', 'auto'):
+            try:
+                if int(devices) != 1:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        if str(strategy).lower() != 'auto':
+            return None
+        acc = str(accelerator).lower()
+        if acc == 'cpu' or (acc == 'auto' and not torch.cuda.is_available()):
+            return torch.device('cpu')
+        if acc in ('gpu', 'cuda', 'auto') and torch.cuda.is_available():
+            return torch.device('cuda')
+        return None
+
+    def _move_to_device(obj, dev):
+        if dev is None or dev.type == 'cpu':
+            return obj
+        if isinstance(obj, torch.Tensor):
+            return obj.to(dev)
+        if isinstance(obj, tuple):
+            return tuple(_move_to_device(x, dev) for x in obj)
+        if isinstance(obj, list):
+            return [_move_to_device(x, dev) for x in obj]
+        return obj
 
     class BaseEstimator:
 
@@ -169,7 +219,10 @@ try:
             self.devices = self.spec.devices
             self.strategy = self.spec.strategy
             self.fabric = None
-            if self.use_fabric:
+            self._single_device = _resolve_single_device(self.accelerator, self.devices, self.strategy) if self.use_fabric else None
+            if self._single_device is not None:
+                self.use_fabric = False
+            elif self.use_fabric:
                 try:
                     from lightning.fabric import Fabric
                     self.fabric = Fabric(accelerator=self.accelerator, devices=self.devices, strategy=self.strategy)
@@ -178,14 +231,49 @@ try:
             self._optimizer = None
             self._criterion = None
 
+        @staticmethod
+        def _is_decay_eligible(name: str, param: torch.Tensor) -> bool:
+            """Only decay 2D+ weight matrices; exclude biases, empirical priors, prototypes, and WeightNorm scales."""
+            if param.ndim < 2 or min(param.shape) < 2:
+                return False
+            lname = name.lower()
+            if lname.startswith('g_') or 'bias' in lname or 'proto' in lname or 'prior' in lname:
+                return False
+            return True
+
+        def _build_param_groups(self, weight_decay: float):
+            if not weight_decay:
+                return [p for p in self.parameters() if p.requires_grad]
+            decay_params, no_decay_params = [], []
+            for name, p in self.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if self._is_decay_eligible(name, p):
+                    decay_params.append(p)
+                else:
+                    no_decay_params.append(p)
+            groups = []
+            if decay_params:
+                groups.append({'params': decay_params, 'weight_decay': weight_decay})
+            if no_decay_params:
+                groups.append({'params': no_decay_params, 'weight_decay': 0.0})
+            return groups
+
         def _setup_training(self):
-            params = [p for p in self.parameters() if p.requires_grad]
+            if not self.use_fabric and getattr(self, '_single_device', None) is not None and self._single_device.type != 'cpu':
+                self.to(self._single_device)
             opt_kwargs = self.spec.optimizer_args.copy()
             if 'lr' not in opt_kwargs and self.spec.lr is not None:
                 opt_kwargs['lr'] = self.spec.lr
             if 'weight_decay' not in opt_kwargs and self.spec.weight_decay is not None:
                 opt_kwargs['weight_decay'] = self.spec.weight_decay
             optimizer_name = self.spec.optimizer.lower()
+            eff_wd = opt_kwargs.get('weight_decay', 0.0) or 0.0
+            params = (
+                self._build_param_groups(eff_wd)
+                if optimizer_name == 'adamw' and eff_wd > 0.0
+                else [p for p in self.parameters() if p.requires_grad]
+            )
             if optimizer_name == 'adam':
                 self._optimizer = torch.optim.Adam(params, **opt_kwargs)
             elif optimizer_name == 'sgd':
@@ -201,6 +289,9 @@ try:
                 raise ValueError(f'Unknown optimizer: {self.spec.optimizer}')
             self._setup_fabric(model_handle=self, optimizer=self._optimizer)
             if not self.use_fabric:
+                if self._optimizer is not None and all(p.device.type == 'cpu' for g in self._optimizer.param_groups for p in g['params']):
+                    if hasattr(self._optimizer, '_cuda_graph_capture_health_check'):
+                        self._optimizer._cuda_graph_capture_health_check = _noop_cuda_graph_check
                 model_handle = self
                 if self.spec.compile_model:
                     model_handle = torch.compile(model_handle, backend=self.spec.compile_backend, mode=self.spec.compile_mode, fullgraph=self.spec.strict_compile)
@@ -208,6 +299,11 @@ try:
 
         def _setup_fabric(self, model_handle=None, optimizer=None):
             if hasattr(self, '_execution_model_container') and len(self._execution_model_container) > 0 and (self._execution_model_container[0] != self):
+                return
+            if getattr(self, '_single_device', None) is not None:
+                if model_handle is not None and hasattr(model_handle, 'to') and self._single_device.type != 'cpu':
+                    model_handle.to(self._single_device)
+                self.use_fabric = False
                 return
             if self.use_fabric:
                 if self.fabric is None:
@@ -249,27 +345,86 @@ try:
                         wrapped_model.to(self.fabric.device)
                 self._execution_model_container = [wrapped_model]
 
+        def _build_lr_scheduler(self, total_steps: int):
+            sched_type = getattr(self.spec, 'lr_scheduler', 'cosine')
+            if not sched_type or str(sched_type).lower() == 'none' or total_steps <= 1:
+                return None
+            if str(sched_type).lower() == 'cosine':
+                import math
+                warmup_ratio = float(getattr(self.spec, 'warmup_ratio', 0.05) or 0.0)
+                min_lr_ratio = float(getattr(self.spec, 'min_lr_ratio', 0.01) or 0.0)
+                warmup_steps = max(1, int(total_steps * warmup_ratio)) if (warmup_ratio > 0 and total_steps >= 10) else 0
+
+                def lr_lambda(step: int) -> float:
+                    if warmup_steps > 0 and step < warmup_steps:
+                        return float(step + 1) / float(warmup_steps)
+                    denom = max(1, total_steps - warmup_steps)
+                    progress = min(1.0, float(step - warmup_steps) / float(denom))
+                    cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+                    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine_decay
+
+                return torch.optim.lr_scheduler.LambdaLR(self._optimizer, lr_lambda=lr_lambda)
+            return None
+
+        def _backward_clip_step(self, model, loss, scheduler=None):
+            if self.use_fabric:
+                self.fabric.backward(loss)
+                if self.spec.grad_clip:
+                    self.fabric.clip_gradients(model, self._optimizer, max_norm=self.spec.grad_clip)
+            else:
+                loss.backward()
+                if self.spec.grad_clip:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=self.spec.grad_clip)
+            self._optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
+
         def _train_loop(self, X, y):
             self.train()
             self.loss_history = []
             if X is None and y is None:
-                for epoch in range(self.epochs):
-                    self._optimizer.zero_grad()
-                    model = self._execution_model_container[0]
-                    outputs = model(None)
-                    loss = outputs[1] if isinstance(outputs, tuple) else outputs
-                    if self.use_fabric:
-                        self.fabric.backward(loss)
-                        if self.spec.grad_clip:
-                            self.fabric.clip_gradients(model, self._optimizer, max_norm=self.spec.grad_clip)
-                    else:
-                        loss.backward()
-                        if self.spec.grad_clip:
-                            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=self.spec.grad_clip)
-                    self._optimizer.step()
-                    self.loss_history.append(loss.detach())
-                    if self.callback:
-                        self.callback(epoch, self, loss)
+                model = self._execution_model_container[0]
+                supports_mb = getattr(self, '_supports_minibatch', False)
+                num_rows = int(getattr(self, '_num_rows', 0) or 0)
+                eff_bs = None
+                if self.batch_size is not None:
+                    eff_bs = int(self.batch_size)
+                elif supports_mb and getattr(self.spec, 'auto_minibatch', True) and num_rows >= 128:
+                    eff_bs = min(256, max(32, num_rows // 16))
+
+                if supports_mb and eff_bs is not None and 0 < eff_bs < num_rows:
+                    drop_last = (num_rows >= 2 * eff_bs)
+                    steps_per_epoch = (num_rows // eff_bs) if drop_last else ((num_rows + eff_bs - 1) // eff_bs)
+                    scheduler = self._build_lr_scheduler(self.epochs * steps_per_epoch)
+                    try:
+                        dev = next(self.parameters()).device
+                    except StopIteration:
+                        dev = torch.device('cpu')
+                    for epoch in range(self.epochs):
+                        perm = torch.randperm(num_rows, device=dev)
+                        epoch_losses = []
+                        limit = (num_rows // eff_bs) * eff_bs if drop_last else num_rows
+                        for start in range(0, limit, eff_bs):
+                            batch_idx = perm[start:start + eff_bs]
+                            self._optimizer.zero_grad()
+                            outputs = model(None, _batch_idx=batch_idx)
+                            loss = outputs[1] if isinstance(outputs, tuple) else outputs
+                            self._backward_clip_step(model, loss, scheduler)
+                            epoch_losses.append(loss.detach())
+                        mean_loss = torch.stack(epoch_losses).mean()
+                        self.loss_history.append(mean_loss)
+                        if self.callback:
+                            self.callback(epoch, self, mean_loss)
+                else:
+                    scheduler = self._build_lr_scheduler(self.epochs)
+                    for epoch in range(self.epochs):
+                        self._optimizer.zero_grad()
+                        outputs = model(None)
+                        loss = outputs[1] if isinstance(outputs, tuple) else outputs
+                        self._backward_clip_step(model, loss, scheduler)
+                        self.loss_history.append(loss.detach())
+                        if self.callback:
+                            self.callback(epoch, self, loss)
                 if self.loss_history:
                     self.loss_history = [l.item() if hasattr(l, 'item') else float(l) for l in self.loss_history]
                 return
@@ -291,6 +446,11 @@ try:
                 if not isinstance(y, torch.Tensor):
                     dtype = torch.long if isinstance(self, BaseClassifier) else torch.float32
                     y = torch.tensor(y, dtype=dtype)
+                sdev = getattr(self, '_single_device', None)
+                if sdev is not None and sdev.type != 'cpu':
+                    X = _move_to_device(X, sdev)
+                    y = _move_to_device(y, sdev)
+            scheduler = self._build_lr_scheduler(self.epochs)
             for epoch in range(self.epochs):
                 self._optimizer.zero_grad()
                 model = self._execution_model_container[0]
@@ -299,15 +459,7 @@ try:
                 else:
                     outputs = model(X)
                 loss = self._criterion(outputs, y)
-                if self.use_fabric:
-                    self.fabric.backward(loss)
-                    if self.spec.grad_clip:
-                        self.fabric.clip_gradients(model, self._optimizer, max_norm=self.spec.grad_clip)
-                else:
-                    loss.backward()
-                    if self.spec.grad_clip:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=self.spec.grad_clip)
-                self._optimizer.step()
+                self._backward_clip_step(model, loss, scheduler)
                 self.loss_history.append(loss.detach())
                 if self.callback:
                     self.callback(epoch, self, loss)
@@ -379,26 +531,19 @@ try:
                 self.loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
             if self.use_fabric:
                 self.loader = self.fabric.setup_dataloaders(self.loader)
-            if self.spec.criterion in ['cross_entropy', 'stable_cross_entropy']:
+            if self.spec.criterion in ['cross_entropy', 'stable_cross_entropy', 'fast_cross_entropy']:
                 weight_tensor = None
                 if self.class_weight is not None:
                     if isinstance(self.class_weight, list):
                         weight_tensor = torch.tensor(self.class_weight, dtype=torch.float32)
                     elif isinstance(self.class_weight, torch.Tensor):
                         weight_tensor = self.class_weight.float()
-                    if self.use_fabric and weight_tensor is not None:
-                        weight_tensor = self.fabric.to_device(weight_tensor)
-                self._criterion = StableCrossEntropyLoss(weight=weight_tensor, reduction='none')
-            elif self.spec.criterion == 'fast_cross_entropy':
-                weight_tensor = None
-                if self.class_weight is not None:
-                    if isinstance(self.class_weight, list):
-                        weight_tensor = torch.tensor(self.class_weight, dtype=torch.float32)
-                    elif isinstance(self.class_weight, torch.Tensor):
-                        weight_tensor = self.class_weight.float()
-                    if self.use_fabric and weight_tensor is not None:
-                        weight_tensor = self.fabric.to_device(weight_tensor)
-                self._criterion = torch.nn.CrossEntropyLoss(weight=weight_tensor, reduction='none')
+                    if weight_tensor is not None:
+                        weight_tensor = self.fabric.to_device(weight_tensor) if self.use_fabric else _move_to_device(weight_tensor, getattr(self, '_single_device', None))
+                if self.spec.criterion in ['cross_entropy', 'stable_cross_entropy']:
+                    self._criterion = StableCrossEntropyLoss(weight=weight_tensor, reduction='none')
+                else:
+                    self._criterion = torch.nn.CrossEntropyLoss(weight=weight_tensor, reduction='none')
             else:
                 self._criterion = torch.nn.NLLLoss(reduction='none')
             if self.spec.mode != 'eval':
@@ -421,6 +566,10 @@ try:
                         y = y.long()
                     if y.ndim > 1 and y.shape[-1] == 1 and (self.spec.criterion in ['cross_entropy', 'stable_cross_entropy', 'fast_cross_entropy']):
                         y = y.squeeze(-1)
+                    if not self.use_fabric:
+                        sdev = getattr(self, '_single_device', None)
+                        X = _move_to_device(X, sdev)
+                        y = _move_to_device(y, sdev)
                     model = self._execution_model_container[0]
                     if isinstance(X, (list, tuple)):
                         outputs = model(*X)
@@ -451,6 +600,8 @@ try:
             with torch.no_grad():
                 if self.use_fabric:
                     X = self.fabric.to_device(X)
+                else:
+                    X = _move_to_device(X, getattr(self, '_single_device', None))
                 model = self._execution_model_container[0]
                 if isinstance(X, (list, tuple)):
                     logits = model(*X)
@@ -471,6 +622,8 @@ try:
             with torch.no_grad():
                 if self.use_fabric:
                     X = self.fabric.to_device(X)
+                else:
+                    X = _move_to_device(X, getattr(self, '_single_device', None))
                 model = self._execution_model_container[0]
                 if isinstance(X, (list, tuple)):
                     logits = model(*X)
@@ -549,6 +702,10 @@ try:
                     else:
                         y = batch[-1]
                         X = batch[0]
+                    if not self.use_fabric:
+                        sdev = getattr(self, '_single_device', None)
+                        X = _move_to_device(X, sdev)
+                        y = _move_to_device(y, sdev)
                     model = self._execution_model_container[0]
                     if isinstance(X, (list, tuple)):
                         outputs = model(*X)
@@ -576,6 +733,8 @@ try:
             with torch.no_grad():
                 if self.use_fabric:
                     X = self.fabric.to_device(X)
+                else:
+                    X = _move_to_device(X, getattr(self, '_single_device', None))
                 model = self._execution_model_container[0]
                 if isinstance(X, (list, tuple)):
                     preds = model(*X)

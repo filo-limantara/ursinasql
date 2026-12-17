@@ -177,11 +177,17 @@ class URSINASQLWrapper:
         raise AttributeError(f"'{name}' not found in UrSqlContext, Model, or Layers.")
 
 class URSINASQLResult:
-    def __init__(self, locals_dict, alias_map, result_var_name:str=None, generated_sql_code:str=None):
+    def __init__(self, locals_dict, alias_map, result_var_name:str=None, generated_sql_code:str=None, last_optimized_query:Any=None):
         self._locals = locals_dict
         self._alias_map = alias_map
         self._result_var_name = result_var_name
         self._generated_sql_code = generated_sql_code
+        self._last_optimized_query = last_optimized_query
+
+    @property
+    def last_optimized_query(self):
+        """Returns the simplified, constant-folded SQL query executed by UrsinaSQL."""
+        return self._last_optimized_query
 
     def get_model_code(self):
         """Returns the internal PyTorch neural network script generated for this execution."""
@@ -290,7 +296,14 @@ class URSINASQLResult:
     def to_pandas(self):
         df = self.fetchdf()
         if hasattr(df, 'to_pandas'):
-            return df.to_pandas()
+            try:
+                return df.to_pandas()
+            except ValueError as exc:
+                from .fol_domains import DomainViolationError
+
+                if isinstance(exc.__cause__, DomainViolationError):
+                    raise exc.__cause__ from None
+                raise
         import pandas as pd
         if isinstance(df, pd.DataFrame):
             return df
@@ -400,6 +413,10 @@ class URSINASQLContext:
         self.functions['lxnorm'] = torch.linalg.norm
         self.functions['wtaver'] = torch.sum
         self.functions['cosine_similarity'] = F.cosine_similarity
+        self.functions['entmax'] = F.softmax
+        self.functions['entmax15'] = F.softmax
+        self.functions['entmax_elastic'] = F.softmax
+        self.functions['elastic_entmax'] = F.softmax
         self.functions['dropout'] = F.dropout
         self.functions['conv2d'] = F.conv2d
         self.functions['maxpool2d'] = F.max_pool2d
@@ -548,6 +565,77 @@ class URSINASQLContext:
     def __len__(self):
         return len(self.data_frames) + len(self.modules) + len(self.functions)
 
+    def build_fuzzy_shape(self, shape_name: str, *args, **kwargs):
+        """Construct a fuzzy membership callable supporting both static scalars and WITH PARAMETERS tensors."""
+        import ursina_torch as pp
+
+        name = shape_name.upper()
+        has_sym = any(hasattr(v, "ctx") for v in (*args, *kwargs.values()))
+        if not has_sym:
+            return getattr(pp, name)(*args, **kwargs)
+
+        def _extract_params(param_names):
+            resolved = {}
+            for idx, pname in enumerate(param_names):
+                if idx < len(args):
+                    resolved[pname] = args[idx]
+                elif pname in kwargs:
+                    resolved[pname] = kwargs[pname]
+                else:
+                    raise ValueError(f"{name} missing required fuzzy shape argument '{pname}'.")
+            return resolved
+
+        import torch
+
+        if name == "GAUSSMF":
+            p = _extract_params(("sigma", "c"))
+            sigma, c = p["sigma"], p["c"]
+
+            def _eval_gauss(x):
+                z = (x - c) / (sigma + 1e-8)
+                return torch.exp(-0.5 * (z * z))
+
+            return _eval_gauss
+
+        if name == "SIGMOID":
+            p = _extract_params(("a", "c"))
+            a, c = p["a"], p["c"]
+            return lambda x: torch.sigmoid(a * (x - c))
+
+        if name == "GBELL":
+            p = _extract_params(("a", "b", "c"))
+            a, b, c = p["a"], p["b"], p["c"]
+
+            def _eval_gbell(x):
+                val = torch.abs((x - c) / (a + 1e-8))
+                return 1.0 / (1.0 + torch.pow(val, 2.0 * b))
+
+            return _eval_gbell
+
+        if name == "TRIMF":
+            p = _extract_params(("a", "b", "c"))
+            a, b, c = p["a"], p["b"], p["c"]
+
+            def _eval_tri(x):
+                left = (x - a) / (b - a + 1e-8)
+                right = (c - x) / (c - b + 1e-8)
+                return torch.clamp(torch.minimum(left, right), min=0.0, max=1.0)
+
+            return _eval_tri
+
+        if name == "TRAPMF":
+            p = _extract_params(("a", "b", "c", "d"))
+            a, b, c, d = p["a"], p["b"], p["c"], p["d"]
+
+            def _eval_trap(x):
+                left = (x - a) / (b - a + 1e-8)
+                right = (d - x) / (d - c + 1e-8)
+                return torch.clamp(torch.minimum(torch.minimum(left, 1.0), right), min=0.0, max=1.0)
+
+            return _eval_trap
+
+        raise ValueError(f"Unsupported symbolic fuzzy shape '{shape_name}'.")
+
     def evaluate_fuzzy_set(self, column, set_name: str, table_name: str = None, inline_bindings: dict = None):
         """Evaluates a fuzzy set on a given column."""
         fismf = None
@@ -591,6 +679,13 @@ class URSINASQLContext:
             
         raise ValueError(f"Fuzzy set '{set_name}' not found.")
 
+    @property
+    def last_optimized_query(self):
+        """Returns the simplified, constant-folded SQL query executed by UrsinaSQL."""
+        if hasattr(self, '_inner_connection') and hasattr(self._inner_connection, 'last_optimized_query'):
+            return self._inner_connection.last_optimized_query
+        return None
+
     def connect(self):
         return URSINASQLConnection(self)
 
@@ -625,16 +720,36 @@ class URSINASQLConnection:
             context: URSINASQLContext object
         """
         self.context = context
+        self._last_query = None
+        self._last_optimized_query = None
+
+    @property
+    def last_optimized_query(self):
+        """Returns the simplified, constant-folded SQL query executed by UrsinaSQL."""
+        return self._last_optimized_query
+
+    def get_last_optimized_query(self):
+        """Returns the simplified, constant-folded SQL query executed by UrsinaSQL."""
+        return self._last_optimized_query
 
     def execute(self, query:str, skip_lark: bool = False):
         try:
-            # Combine all context sources
+            self._last_query = query
+
+            # Combine all context sources first so lossless query optimization
+            # can inspect registered tensors, parameters, DataFrames, and modules
+            # and never short-circuit any identifier with requires_grad=True.
             full_context = {}
             if self.context.data_context:
                 full_context.update(self.context.data_context)
             full_context.update(self.context.data_frames)
             full_context.update(self.context.modules)
             full_context.update(self.context.functions)
+            for fn_k, fn_v in list(self.context.functions.items()):
+                if fn_k.lower() not in full_context:
+                    full_context[fn_k.lower()] = fn_v
+                if fn_k.upper() not in full_context:
+                    full_context[fn_k.upper()] = fn_v
 
             # BRIDGE-1: Inject catalog for lazy table resolution in get_table()
             if self.context.catalog is not None:
@@ -642,9 +757,20 @@ class URSINASQLConnection:
             
             full_context['_sql_ctx'] = self.context
 
+            effective_query = query
+            try:
+                from .optimizer import optimize_query_sql
+                opt_res = optimize_query_sql(query, context=full_context)
+                self._last_optimized_query = opt_res
+                effective_query = str(opt_res)
+            except Exception as opt_err:
+                logger.debug("UrsinaSQL query optimization skipped: %s", opt_err)
+                self._last_optimized_query = query
+                effective_query = query
+
             # Plan Cache Lookup (Option B)
             schema_sig = _compute_schema_signature(full_context)
-            plan_cache_key = (query.strip(), schema_sig)
+            plan_cache_key = (effective_query.strip(), schema_sig)
 
             if plan_cache_key in _QUERY_PLAN_CACHE:
                 cached_item = _QUERY_PLAN_CACHE[plan_cache_key]
@@ -658,11 +784,11 @@ class URSINASQLConnection:
                 if 'execute_script' in exec_globals:
                     result_locals = exec_globals['execute_script'](full_context)
                     result_var_name = result_locals.get('__result_var_name__')
-                    return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=cached_code)
+                    return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=cached_code, last_optimized_query=self._last_optimized_query)
                 else:
                     return None
 
-            # 0. Validate with Lark (Triggers Grammar Coverage Logging)
+            # 0. Validate with Lark (Triggers Grammar Coverage Logging on raw user SQL)
             if not skip_lark:
                 import ursina_sql.language as ul
                 try:
@@ -678,7 +804,7 @@ class URSINASQLConnection:
             # 1. Transpile
             from .transpiler import SQLGlotPPTranspiler
             transpiler = SQLGlotPPTranspiler(full_context)
-            code = transpiler.generate(query)
+            code = transpiler.generate(effective_query)
             
             if self.context.verbose:
                 logger.info("--- Generated Code ---")
@@ -729,7 +855,7 @@ class URSINASQLConnection:
                     print("----------------------------")
                     raise inner_e
                 result_var_name = result_locals.get('__result_var_name__')
-                return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=code)
+                return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=code, last_optimized_query=self._last_optimized_query)
             else:
                 return None
 
@@ -745,7 +871,7 @@ class URSINASQLConnection:
                 import sys
                 line = e.errors[0].get('line') if getattr(e, 'errors', None) else 1
                 col = e.errors[0].get('col') if getattr(e, 'errors', None) else 1
-                err = UrsinasCompilerError(f"Syntax Error: {str(e)}", query=query, line=line, col=col)
+                err = UrsinasCompilerError(f"Syntax Error: {str(e)}", query=effective_query, line=line, col=col)
                 print(str(err), file=sys.stderr)
                 raise SystemExit(str(err))
                 

@@ -3,7 +3,7 @@ URSINASQL
 readme template version: 1.0.0
 
 ABSTRACT: 
-URSINASQL (Unified Relational System for Intelligent Neuro-symbolic Analytics and Semantic Query Language) is an Ahead-Of-Time (AOT) declarative deep learning compiler and domain-specific language (NeSy Type 5 architecture). Engineered to resolve the "Knives vs. Scissors" crisis in autonomous neural code generation, UrsinaSQL replaces unconstrained, infinite-branching imperative Python (`torch.nn`) with a closed, loop-free, typed $LL(1)$ Earley relational grammar. Built on a decoupled 3-Plane Micro-Kernel Architecture (zero-Torch `ursinas_core` Control Plane, pluggable `ITensorBackendEngine` Execution Plane, and zero-copy Apache Arrow DLPack `IStorageBackend` Storage Plane with ambient thread-local `UrsinasContext`), relational queries (SELECT, JOIN, WHERE, GROUP BY, bounded CTEs, and differentiable `search()` hybrid retrieval UDTFs) are lowered via Kahn topological DAG ordering into an immutable Static Single Assignment (SSA) Tensor Intermediate Representation (`ursina_torch`) and compiled via TorchInductor into optimized C++/CUDA Triton execution kernels. By introducing Differentiable Data Independence (DDI), UrsinaSQL decouples logical query semantics from numerical physical representations, automatically conditioning the empirical sample Hessian to $\text{diag}(\hat{H}) = \mathbf{1}$ and preventing gradient explosion across skewed tabular distributions. UrsinaSQL integrates an AST-level 5-Point Dynamic Anti-Cheat Auditor and powers TabSurv-60, an audited 720-trial multi-model benchmark where compiler guardrails double first-shot resolution (+30.00% macro Pass@1), slash token consumption by 2.78x, eliminate 75.00% of catastrophic gradient collapses, and achieve exact zero-cost execution parity with hand-crafted PyTorch on GPU hardware.
+URSINASQL (Unified Relational System for Intelligent Neuro-symbolic Analytics and Semantic Query Language) is an Ahead-Of-Time (AOT) declarative deep learning compiler and domain-specific language (NeSy Type 5 architecture). Engineered to resolve the "Knives vs. Scissors" crisis in autonomous neural code generation, UrsinaSQL replaces unconstrained, infinite-branching imperative Python (`torch.nn`) with a closed, loop-free, typed $LL(1)$ Earley relational grammar. Built on a decoupled 3-Plane Micro-Kernel Architecture (zero-Torch `ursinas_core` Control Plane, pluggable `ITensorBackendEngine` Execution Plane, and zero-copy Apache Arrow DLPack `IStorageBackend` Storage Plane with ambient thread-local `UrsinasContext`), relational queries (SELECT, JOIN, WHERE, GROUP BY, bounded CTEs, and differentiable `search()` hybrid retrieval UDTFs) are lowered via Kahn topological DAG ordering into an immutable Static Single Assignment (SSA) Tensor Intermediate Representation (`ursina_torch`) and compiled via TorchInductor into optimized C++/CUDA Triton execution kernels. By introducing Differentiable Data Independence (DDI), UrsinaSQL decouples logical query semantics from numerical physical representations, automatically conditioning the empirical sample Hessian to $\text{diag}(\hat{H}) = \mathbf{1}$ and preventing gradient explosion across skewed tabular distributions. UrsinaSQL integrates an AST-level 5-Point Dynamic Anti-Cheat Auditor, native axiomatic Aumann-Shapley XAI attribution (`explain_predict`), glassbox Multivariate Monotonic Feature Transforms (MMFT), and powers TabSurv-60, an audited 720-trial multi-model benchmark where compiler guardrails double first-shot resolution (+30.00% macro Pass@1), slash token consumption by 2.78x, prevent all 17/180 catastrophic regression collapses (0/180 under Boundary Dual-Manifold Conditioning), and achieve exact zero-cost execution parity with hand-crafted PyTorch on GPU hardware.
 
 -------------------------------------------------------------------------------
 TABLE OF CONTENTS
@@ -151,6 +151,76 @@ Expected Output (Terminal):
     [properdocs] Serving site at http://127.0.0.1:9090
     [properdocs] Press Ctrl+C to stop.
 
+#### 2.5 Explainable AI (XAI) & Monotonic Glassbox Inference
+
+Extract axiomatic feature attributions via Aumann-Shapley path integrals (`explain_predict`, the default blackbox explanation engine) or construct inherently interpretable glassbox layers via `MonotonicTensor`:
+
+```python
+import torch
+import torch.nn as nn
+from ursinasql import explain_predict
+from ursina_torch import MonotonicTensor
+
+# 1. Axiomatic Attribution on Compiled Relational Model
+class SimpleClassifier(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 2)
+    def forward(self, x):
+        return self.fc(x)
+
+model = SimpleClassifier()
+x_input = torch.tensor([[1.2, -0.5, 3.1, 0.8]])
+# Default blackbox explanation via 50-step Gauss-Legendre quadrature
+attr = explain_predict(model, x_input, target_class=1, steps=50)
+print("Aumann-Shapley Feature Attributions:\n", attr)
+
+# 2. Inherently Interpretable Monotonic Feature Transform (MMFT)
+# Guarantees dy_j / dx_i >= 0 by integrating softplus spline derivatives
+mmft = MonotonicTensor(in_features=4, out_features=1, num_basis=8)
+monotonic_out = mmft(x_input)
+print("Monotonic Prediction:\n", monotonic_out)
+```
+
+#### 2.6 Release v0.1.0 Wheel Bundle, Documentation & Preprints
+
+Install the self-contained 6-wheel `v0.1.0` bundle from [GitHub Releases v0.1.0](https://github.com/filo-limantara/ursinasql/releases/tag/v0.1.0) and verify cryptographic integrity first:
+
+```bash
+# 1. Verify wheel checksums against the release SHA256SUMS.txt ledger
+sha256sum -c SHA256SUMS.txt
+
+# 2. Install all 6 cleanroom wheels (offline-ready dependency closure)
+pip install --no-deps \
+  solidthon-0.1.0-py3-none-any.whl \
+  solidtm-0.1.0-py3-none-any.whl \
+  ursinas_core-0.1.0-py3-none-any.whl \
+  ursina_torch-0.1.0-py3-none-any.whl \
+  ursirag-0.2.0-py3-none-any.whl \
+  ursinasql-0.1.0-py3-none-any.whl
+```
+
+* **Documentation (Dual-Mode):** [User Reference](https://ursinasql-docs.pages.dev/) | [LLM Compact Context (`llms.txt`)](https://ursinasql-docs.pages.dev/llms.txt) | [Full Language Manual (`llms-full.txt`)](https://ursinasql-docs.pages.dev/llms-full.txt)
+* **Interactive Colab Suite (5 Self-Contained Zero-Key Notebooks):**
+
+| Track | Notebook | Colab Launch |
+|---|---|---|
+| 00 · Spearhead (60s End-to-End) | `notebooks/00_ursinasql_spearhead.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/00_ursinasql_spearhead.ipynb) |
+| 01 · Differentiable SQL & Autograd | `notebooks/01_differentiable_sql_and_autograd.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/01_differentiable_sql_and_autograd.ipynb) |
+| 02 · Multi-Family ML & Systems Speed | `notebooks/02_ml_180_models_and_systems_speed.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/02_ml_180_models_and_systems_speed.ipynb) |
+| 03 · FOL, Bounded HOL & Fuzzy Logic | `notebooks/03_fol_hol_and_fuzzy_logic.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/03_fol_hol_and_fuzzy_logic.ipynb) |
+| 04 · UrsiRAG & Live Feedback | `notebooks/04_ursirag_and_live_feedback.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/04_ursirag_and_live_feedback.ipynb) |
+
+* **Zenodo Preprints & Replication Bundle (Phase 2 Placeholders):**
+
+| Artifact | DOI Placeholder |
+|---|---|
+| Paper 1 — Knives vs. Scissors | `TBD_ZENODO_PAPER1_DOI` |
+| Paper 2 — Differentiable Data Independence | `TBD_ZENODO_PAPER2_DOI` |
+| Paper 3 — SSA Relational Compiler | `TBD_ZENODO_PAPER3_DOI` |
+| Paper 4 — TabSurv-60 Benchmark | `TBD_ZENODO_PAPER4_DOI` |
+| Replication & Audit Bundle | `TBD_ZENODO_REPLICATION_DOI` |
+
 ### 3. Architectural Blueprint
 
 The ecosystem operates on a decoupled **3-Plane Micro-Kernel Architecture** (Plan 32) governed by strict dependency inversion:
@@ -267,6 +337,8 @@ strictly enforced within this domain:
 * Reasoning Starvation: An evaluation failure mode where test-time compute models exhaust their allocated token budgets during multi-turn reflection before emitting complete, executable code.
 * Anti-Cheat Dynamic Auditor: An AST-level verification engine that inspects computational graphs, enforcing non-zero parameter mutations ($\Delta W \neq 0$), backward gradient propagation ($\nabla_W \mathcal{L} \neq 0$), and strict prohibition of direct target leakage.
 * Inverted Dependency Isolation: The strict architectural boundary mandating that the retrieval subsystem (`ursirag`) has zero knowledge of and cannot import `ursinasql` or `ursina_torch`.
+* Aumann-Shapley Attribution: An axiomatic, path-integral formulation of Shapley values for continuous, differentiable relational models that satisfies efficiency, monotonicity, dummy player, and affine linearity without Monte Carlo exponential sampling overhead.
+* Multivariate Monotonic Feature Transform (MMFT): An inherently interpretable Generalized Additive Model (GAM) tensor layer (`MonotonicTensor`) where univariate curves are guaranteed non-decreasing via softplus spline derivatives ($f'_{j, i}(x_i) > 0$), providing glassbox transparency and verifiable evidence aggregation.
 
 ### 5. System Guardrails
 
@@ -278,3 +350,4 @@ constraints:
 3. Bounded Recurrence Constraint: Arbitrary imperative recursion or infinite while-loops are structurally rejected at the grammar level (defending against Rice's Theorem). Recurrent layers must use bounded Common Table Expressions (CTEs).
 4. Numerical Invariant Preconditioning: All continuous relational columns must pass through DDI variance normalization before dense matrix multiplication.
 5. Single Source of Truth (SSOT) Metrology: No magic numbers in research reports or LaTeX papers. All empirical metrics must be compiled directly from raw evaluation JSON logs via deterministic scripts (`generate_reports.py` and `calculate_paper_data.py`).
+6. Monotonic Evidence Aggregation Invariant: Multi-channel evidence aggregators (`MonotonicAggregator`) must constrain combination weights to non-negative domains ($|W_{c, i}| \ge 0$), preventing inverted directional influence on class decision logits.

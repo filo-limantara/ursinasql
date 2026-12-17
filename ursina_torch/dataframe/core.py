@@ -152,7 +152,10 @@ try:
             for k in self.keys:
                 k.mk_node(_new_id)
             inputs = [self.df.id] + [k.id for k in self.keys]
-            return self.df.__class__(ctx=self.df.ctx, cols=self.df.cols, types=self.df.types, db_name=self.df.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='groupby_transform', func_name='transform', inputs=inputs, params={'func': func}), id=_new_id)
+            res = self.df.__class__(ctx=self.df.ctx, cols=self.df.cols, types=self.df.types, shape=self.df.shape, db_name=self.df.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='groupby_transform', func_name='transform', inputs=inputs, params={'func': func}), id=_new_id)
+            if hasattr(self.df, '_col_widths'):
+                res._col_widths = self.df._col_widths.copy()
+            return res
 
         def mean(self) -> 'DataFrame':
             return self.transform('mean')
@@ -172,6 +175,15 @@ try:
         def count(self) -> 'DataFrame':
             return self.transform('count')
 
+        def quantile(self, q: float = 0.5) -> 'DataFrame':
+            q_val = float(q)
+            if q_val > 1.0 and q_val <= 100.0:
+                q_val = q_val / 100.0
+            return self.transform(f'quantile:{q_val}')
+
+        def median(self) -> 'DataFrame':
+            return self.transform('quantile:0.5')
+
         def agg(self, func) -> 'DataFrame':
             """Alias for transform for GNN compatibility."""
             return self.transform(func)
@@ -184,6 +196,53 @@ try:
             else:
                 processed.append(d)
         return concat(processed, axis=1)
+
+    def _infer_df_width(obj: Any) -> int:
+        """Infers the physical column count of a symbolic DataFrame/Series or tensor operand."""
+        if isinstance(obj, ps.DF):
+            col_widths = getattr(obj, '_col_widths', None)
+            cols = getattr(obj, 'cols', None)
+            cw_sum = sum(int(col_widths.get(c, 1)) for c in cols) if (col_widths and cols) else 0
+            sh = getattr(obj, 'shape', None)
+            sh_w = int(sh[-1]) if (sh is not None and len(sh) >= 2 and sh[-1] is not None) else 0
+            if sh_w > 0 or cw_sum > 0:
+                return max(sh_w, cw_sum)
+            if cols:
+                return len(cols)
+            return 1
+        sh = getattr(obj, 'shape', None)
+        if sh is not None and len(sh) >= 2 and sh[-1] is not None:
+            return int(sh[-1])
+        return 1
+
+    def _broadcast_op_meta(left: Any, right: Any) -> tuple[Optional[tuple], int]:
+        """Computes broadcasted (shape, width) metadata for an elementwise binary operation."""
+        lw = _infer_df_width(left)
+        rw = _infer_df_width(right)
+        out_width = max(lw, rw) if (lw == 1 or rw == 1 or lw == rw) else lw
+
+        def _row_hint(x: Any) -> Optional[int]:
+            if getattr(getattr(x, 'prev_ops', None), 'op_type', None) == 'parameter':
+                return None
+            sh = getattr(x, 'shape', None)
+            if sh is None or len(sh) == 0 or not isinstance(sh[0], int):
+                return None
+            if len(sh) == 1 and sh[0] == out_width:
+                return None
+            return sh[0]
+
+        lr = _row_hint(left)
+        rr = _row_hint(right)
+        out_rows = None
+        if lr is not None and lr > 1:
+            out_rows = lr
+        elif rr is not None and rr > 1:
+            out_rows = rr
+        elif lr == 1 and rr == 1:
+            out_rows = 1
+
+        out_shape = (out_rows, out_width) if out_rows is not None else None
+        return out_shape, out_width
 
     class DataFrame(ps.DF):
         @classmethod
@@ -262,10 +321,10 @@ try:
                     col_idx = self.cols.index(col_name)
                     old_tensor = self._data_tensor[:, col_idx]
                     
-                    mapping = torch.zeros(len(old_dict), dtype=torch.long)
+                    mapping = torch.zeros(len(old_dict) + 1, dtype=torch.long)
+                    word_to_new_id = {word: idx + 1 for idx, word in enumerate(unified_dict)}
                     for old_i, word in enumerate(old_dict):
-                        new_i = unified_dict.index(word) if word in unified_dict else 0
-                        mapping[old_i] = new_i
+                        mapping[old_i + 1] = word_to_new_id.get(word, 0)
                         
                     new_tensor = mapping[old_tensor.long()]
                     self._data_tensor[:, col_idx] = new_tensor.to(self._data_tensor.dtype)
@@ -278,7 +337,21 @@ try:
             col = self.columns[0]
             t = self.select([col]).to_tensor()
             mask = (t == 0).bool()
-            return DataFrame(data={'result': mask}, ctx=self.ctx)
+            res = DataFrame(data={'result': mask}, ctx=self.ctx)
+            res.metadata.setdefault("original_dtypes", {})['result'] = 'BOOLEAN'
+            return res
+
+        def is_not_null(self) -> 'DataFrame':
+            """ Returns a DataFrame with boolean mask indicating non-nulls.
+            Null, None, or NaN are represented as 0 in tensors. """
+            if not self.columns:
+                return self
+            col = self.columns[0]
+            t = self.select([col]).to_tensor()
+            mask = (t != 0).bool()
+            res = DataFrame(data={'result': mask}, ctx=self.ctx)
+            res.metadata.setdefault("original_dtypes", {})['result'] = 'BOOLEAN'
+            return res
 
         def _get_semantic_type(self, col=None):
             if col is None and getattr(self, "cols", None):
@@ -440,35 +513,36 @@ try:
                     resolved_cols.append(match if match is not None else c)
             cols = resolved_cols
             res = super().select(cols)
+            col_widths = getattr(self, '_col_widths', {}).copy()
+            if len(self.cols) == 1 and self.shape and len(self.shape) > 1 and self.shape[1] is not None:
+                col_widths[self.cols[0]] = max(col_widths.get(self.cols[0]) or 1, self.shape[1])
+            elif hasattr(self, '_values_cache'):
+                for c, v in self._values_cache.items():
+                    if c not in col_widths:
+                        col_widths[c] = _infer_df_width(v)
+
+            physical_indices = []
             if res.prev_ops and res.prev_ops.op_type == 'select':
-                col_widths = getattr(self, '_col_widths', {}).copy()
-                if len(self.cols) == 1 and self.shape and len(self.shape) > 1:
-                    col_widths[self.cols[0]] = self.shape[1]
-                elif hasattr(self, '_values_cache'):
-                    for c, v in self._values_cache.items():
-                        if c not in col_widths:
-                            col_widths[c] = v.shape[1] if (hasattr(v, 'shape') and v.shape and len(v.shape) > 1) else 1
-                
                 col_starts = {}
                 curr_idx = 0
                 for c in self.cols:
                     col_starts[c] = curr_idx
-                    curr_idx += col_widths.get(c, 1)
-                
-                physical_indices = []
+                    curr_idx += col_widths.get(c) or 1
+
                 for c in cols:
                     if c in col_starts:
                         start = col_starts[c]
-                        w = col_widths.get(c, 1)
+                        w = col_widths.get(c) or 1
                         physical_indices.extend(list(range(start, start + w)))
                 if physical_indices:
                     res.prev_ops.params['cols_idx'] = ','.join(map(str, physical_indices))
 
             if self.shape:
-                if 'physical_indices' in locals() and physical_indices:
+                if physical_indices:
                     res.shape = (self.shape[0], len(physical_indices))
                 else:
                     res.shape = (self.shape[0], len(cols))
+            res._col_widths = {new_c: col_widths.get(old_c, 1) for old_c, new_c in zip(cols, res.cols)}
             res._col_meta = getattr(self, '_col_meta', {}).copy()
             res.metadata = getattr(self, 'metadata', {}).copy()
             for meta_key in ['original_dtypes', 'string_mappings']:
@@ -479,17 +553,20 @@ try:
                             new_meta[new_c] = res.metadata[meta_key][old_c]
                     res.metadata[meta_key] = new_meta
             # print(f'DEBUG select RETURNED. res.metadata: {res.metadata}') #never activate this
-            if hasattr(self, '_data_tensor'):
-                indices = []
-                valid = True
-                for c in cols:
-                    if c in self.cols:
-                        indices.append(self.cols.index(c))
-                    else:
-                        valid = False
-                        break
-                if valid and len(indices) == len(cols):
-                    res._data_tensor = self._data_tensor[:, indices]
+            if hasattr(self, '_data_tensor') and self._data_tensor is not None:
+                if physical_indices and max(physical_indices) < self._data_tensor.shape[1]:
+                    res._data_tensor = self._data_tensor[:, physical_indices]
+                else:
+                    indices = []
+                    valid = True
+                    for c in cols:
+                        if c in self.cols:
+                            indices.append(self.cols.index(c))
+                        else:
+                            valid = False
+                            break
+                    if valid and len(indices) == len(cols):
+                        res._data_tensor = self._data_tensor[:, indices]
             if hasattr(self, '_mask_tensor'):
                 res._mask_tensor = self._mask_tensor
             return res
@@ -499,42 +576,70 @@ try:
             self.mk_node(_new_id)
             node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.sum', inputs=[self.id])
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=[f'{c}_sum' for c in self.cols], types=self.types, db_name=f'{self.db_name}_sum', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+            col_name = f'{self.cols[0]}_sum' if len(self.cols) == 1 else f'{self.db_name}_sum'
+            out_type = [self.types[0]] if self.types else [torch.float32]
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_sum', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
 
         def mean(self) -> 'DataFrame':
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
             node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.mean', inputs=[self.id])
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=[f'{c}_mean' for c in self.cols], types=self.types, db_name=f'{self.db_name}_mean', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+            col_name = f'{self.cols[0]}_mean' if len(self.cols) == 1 else f'{self.db_name}_mean'
+            out_type = [self.types[0]] if self.types else [torch.float32]
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_mean', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
 
         def min(self) -> 'DataFrame':
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
             node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.min', inputs=[self.id])
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=[f'{c}_min' for c in self.cols], types=self.types, db_name=f'{self.db_name}_min', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+            col_name = f'{self.cols[0]}_min' if len(self.cols) == 1 else f'{self.db_name}_min'
+            out_type = [self.types[0]] if self.types else [torch.float32]
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_min', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
 
         def max(self) -> 'DataFrame':
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
             node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.max', inputs=[self.id])
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=[f'{c}_max' for c in self.cols], types=self.types, db_name=f'{self.db_name}_max', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+            col_name = f'{self.cols[0]}_max' if len(self.cols) == 1 else f'{self.db_name}_max'
+            out_type = [self.types[0]] if self.types else [torch.float32]
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_max', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
 
         def std(self, unbiased=True) -> 'DataFrame':
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
             node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.std', inputs=[self.id], params={'unbiased': unbiased})
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=[f'{c}_std' for c in self.cols], types=self.types, db_name=f'{self.db_name}_std', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+            col_name = f'{self.cols[0]}_std' if len(self.cols) == 1 else f'{self.db_name}_std'
+            out_type = [self.types[0]] if self.types else [torch.float32]
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_std', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
 
         def var(self, unbiased=True) -> 'DataFrame':
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
             node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.var', inputs=[self.id], params={'unbiased': unbiased})
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=[f'{c}_var' for c in self.cols], types=self.types, db_name=f'{self.db_name}_var', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+            col_name = f'{self.cols[0]}_var' if len(self.cols) == 1 else f'{self.db_name}_var'
+            out_type = [self.types[0]] if self.types else [torch.float32]
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_var', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
+
+        def quantile(self, q: float = 0.5) -> 'DataFrame':
+            q_val = float(q)
+            if q_val > 1.0 and q_val <= 100.0:
+                q_val = q_val / 100.0
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.quantile', inputs=[self.id], params={'q': q_val, 'dim': 0})
+            self.ctx.register_node(node)
+            res = self.__class__(ctx=self.ctx, cols=[f'{c}_qtl' for c in self.cols], types=self.types, db_name=f'{self.db_name}_qtl', prev_ops=node, id=_new_id, shape=(1, len(self.cols)) if self.shape else None)
+            if getattr(self, '_col_widths', None):
+                res._col_widths = {f'{c}_qtl': int(self._col_widths.get(c, 1)) for c in self.cols}
+            return res
+
+        def median(self) -> 'DataFrame':
+            return self.quantile(0.5)
 
         def where(self, mask: 'DataFrame', method: str='hard') -> 'DataFrame':
             """
@@ -582,9 +687,11 @@ try:
             case_specs = []
             flat_inputs = []
             for i, (mask, val) in enumerate(cases):
+                mask.mk_node(_new_id)
                 flat_inputs.append(mask.id)
                 mask_idx = len(flat_inputs) - 1
                 if isinstance(val, DataFrame):
+                    val.mk_node(_new_id)
                     flat_inputs.append(val.id)
                     case_specs.append({'type': 'df', 'idx': len(flat_inputs) - 1, 'mask_idx': mask_idx})
                 else:
@@ -592,13 +699,15 @@ try:
             default_spec = None
             if default is not None:
                 if isinstance(default, DataFrame):
+                    default.mk_node(_new_id)
                     flat_inputs.append(default.id)
                     default_spec = {'type': 'df', 'idx': len(flat_inputs) - 1}
                 else:
                     default_spec = {'type': 'scalar', 'val': default}
             node = ps.IRNode(target_id=_new_id, op_type='case_when', func_name='case_when', inputs=flat_inputs, params={'cases': case_specs, 'default': default_spec, 'col_name': col_name})
             self.ctx.register_node(node)
-            return DataFrame(ctx=self.ctx, cols=[col_name], types=[torch.float32], prev_ops=node, id=_new_id)
+            out_shape = (self.shape[0], 1) if (self.shape and len(self.shape) >= 1) else None
+            return DataFrame(ctx=self.ctx, cols=[col_name], types=[torch.float32], prev_ops=node, id=_new_id, shape=out_shape)
 
         def __init__(self, *args, requires_grad: bool=False, is_parameter: bool=False, shape: tuple=None, init: str='randn', source_id: str=None, **kwargs):
             """
@@ -682,7 +791,11 @@ try:
                         rows = 1
                         total_width = 0
                         for v in vals:
-                            if hasattr(v, 'shape') and v.shape is not None:
+                            if isinstance(v, (ps.DF, DataFrame)):
+                                if hasattr(v, 'shape') and v.shape is not None and len(v.shape) > 0:
+                                    rows = v.shape[0]
+                                total_width += _infer_df_width(v)
+                            elif hasattr(v, 'shape') and v.shape is not None:
                                 rows = v.shape[0] if len(v.shape) > 0 else 1
                                 if len(v.shape) > 1:
                                     total_width += v.shape[1]
@@ -733,7 +846,7 @@ try:
                             else:
                                 v_tensor = torch.tensor([v.inner], dtype=torch.float32) if isinstance(v.inner, (int, float)) else v.inner
                             if len(v_tensor.shape) == 1 and v_tensor.shape[0] == 1 and shape[0] > 1:
-                                v_tensor = v_tensor.expand(shape[0]).clone()
+                                v_tensor = v_tensor.expand(shape[0]).unsqueeze(1).clone()
                             c_df = DataFrame(init_param=v_tensor, ctx=ctx, requires_grad=True, in_place=v.inplace)
                             processed_vals.append(c_df)
                         elif isinstance(v, LazyInitializer):
@@ -767,14 +880,14 @@ try:
                     self._col_widths = {}
                     for i, (c, v) in enumerate(data.items()):
                         pv = processed_vals[i] if i < len(processed_vals) else None
-                        if hasattr(pv, 'shape') and pv.shape and len(pv.shape) > 1:
+                        if isinstance(pv, (ps.DF, DataFrame)):
+                            self._col_widths[c] = _infer_df_width(pv)
+                        elif isinstance(v, (ps.DF, DataFrame)):
+                            self._col_widths[c] = _infer_df_width(v)
+                        elif hasattr(pv, 'shape') and pv.shape and len(pv.shape) > 1:
                             self._col_widths[c] = pv.shape[1]
                         elif hasattr(v, 'shape') and v.shape and len(v.shape) > 1:
                             self._col_widths[c] = v.shape[1]
-                        elif hasattr(v, 'cols') and v.cols and len(v.cols) > 1:
-                            self._col_widths[c] = len(v.cols)
-                        elif getattr(v, '_col_widths', None) and c in v._col_widths:
-                            self._col_widths[c] = v._col_widths[c]
                         else:
                             self._col_widths[c] = 1
                 else:
@@ -1120,17 +1233,33 @@ try:
             elif op.op_type == 'soft_merge':
                 left = input_schemas[0]
                 right = input_schemas[1]
+                params = op.params or {}
+                b_cols = params.get('blend_cols')
+                r_alias = params.get('right_alias')
+                suff = f'_{r_alias}' if r_alias else '_soft'
                 new_cols = []
                 new_types = []
                 if left:
                     new_cols.extend(left.columns)
                     new_types.extend(left.types)
                 if right:
-                    for c, t in zip(right.columns, right.types):
-                        new_cols.append(f'soft_{c}')
+                    seen = set(new_cols)
+                    iter_pairs = zip(right.columns, right.types)
+                    if b_cols is not None:
+                        b_set = set(b_cols)
+                        iter_pairs = [(c, t) for c, t in iter_pairs if c in b_set]
+                    for c, t in iter_pairs:
+                        tc = c if c not in seen else f'{c}{suff}'
+                        while tc in seen:
+                            tc = f'{tc}_r'
+                        seen.add(tc)
+                        new_cols.append(tc)
                         new_types.append(t)
                 rows = left.shape[0] if left and left.shape else None
-                return ps.Schema(columns=new_cols, types=new_types, shape=(rows, len(new_cols)))
+                b_idx = params.get('blend_indices')
+                r_w = len(b_idx) if b_idx is not None else (right.shape[1] if right and right.shape and len(right.shape) > 1 else len(new_cols) - (len(left.columns) if left else 0))
+                l_w = left.shape[1] if left and left.shape and len(left.shape) > 1 else (len(left.columns) if left else 0)
+                return ps.Schema(columns=new_cols, types=new_types, shape=(rows, l_w + r_w))
             elif op.op_type == 'hard_merge':
                 left = input_schemas[0]
                 right = input_schemas[1]
@@ -1249,13 +1378,50 @@ try:
             res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=node.target_id, prev_ops=node, id=node.target_id, shape=new_shape)
             res._col_meta = getattr(self, '_col_meta', {}).copy()
             res.metadata = getattr(self, 'metadata', {}).copy()
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
             if hasattr(self, '_data_tensor') and self._data_tensor is not None:
                 res._data_tensor = self._data_tensor.squeeze(dim)
             if hasattr(self, '_dictionary'):
                 res._dictionary = self._dictionary
             return res
 
-        def __getitem__(self, key: Union[int, str, list[str], tuple, bool]) -> Union['DataFrame', 'Series', torch.Tensor]:
+        def _slice_channels(self, idxs: list[int], as_series: bool) -> Union['DataFrame', 'Series']:
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            cols_idx_str = ', '.join(str(i) for i in idxs)
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='select',
+                func_name='select',
+                inputs=[self.id],
+                params={'cols_idx': cols_idx_str},
+            )
+            base_c = self.cols[0] if getattr(self, 'cols', None) else 'c'
+            base_t = self.types[0] if getattr(self, 'types', None) else torch.float32
+            out_cols = [f'{base_c}_{i}' for i in idxs]
+            out_types = [base_t] * len(idxs)
+            out_shape = (
+                (self.shape[0], len(idxs))
+                if (getattr(self, 'shape', None) and len(self.shape) >= 1)
+                else None
+            )
+            cls = Series if as_series else DataFrame
+            res = cls(
+                ctx=self.ctx,
+                cols=out_cols,
+                types=out_types,
+                db_name=self.db_name,
+                prev_ops=node,
+                id=_new_id,
+                shape=out_shape,
+            )
+            res._col_widths = {c: 1 for c in out_cols}
+            if hasattr(self, '_data_tensor') and self._data_tensor is not None:
+                res._data_tensor = self._data_tensor[:, idxs]
+            return res
+
+        def __getitem__(self, key: Union[int, str, list[str], tuple, slice, bool]) -> Union['DataFrame', 'Series', torch.Tensor]:
             if isinstance(key, bool):
                 # Filter rows by boolean literal
                 if key:
@@ -1263,23 +1429,37 @@ try:
                 else:
                     return self.hard_filter(threshold=2.0) # Always false, threshold > 1.0
 
-            if isinstance(key, int):
-                if key < 0 or key >= len(self.cols):
-                    raise IndexError(f"Column index {key} out of bounds for DataFrame with {len(self.cols)} columns")
-                key = self.cols[key]
-                
             if isinstance(key, tuple):
                 if len(key) == 2:
                     if (key[0] is Ellipsis) or (isinstance(key[0], slice) and key[0] == slice(None)):
+                        if isinstance(key[1], int):
+                            return self[key[1]]
                         if isinstance(key[1], list):
                             if all((isinstance(k, int) for k in key[1])):
                                 return self.iloc(key[1])
                             elif all((isinstance(k, str) for k in key[1])):
                                 return self.select(cols=key[1])
                         elif isinstance(key[1], slice):
-                            start, stop, step = key[1].start, key[1].stop, key[1].step
-                            cols = self.cols[start:stop:step]
+                            col_slice = key[1]
+                            width = _infer_df_width(self)
+                            if len(self.cols) == 1 and width > 1:
+                                idxs = list(range(*col_slice.indices(width)))
+                                if not idxs:
+                                    raise IndexError(f"Empty channel slice {col_slice} for width {width}")
+                                return self._slice_channels(idxs, as_series=(len(idxs) == 1))
+                            cols = self.cols[col_slice]
                             return self.select(cols=cols)
+
+            if isinstance(key, int):
+                width = _infer_df_width(self)
+                if len(self.cols) == 1 and width > 1:
+                    k = key + width if key < 0 else key
+                    if k < 0 or k >= width:
+                        raise IndexError(f"Column index {key} out of bounds for channel width {width}")
+                    return self._slice_channels([k], as_series=True)
+                if key < 0 or key >= len(self.cols):
+                    raise IndexError(f"Column index {key} out of bounds for DataFrame with {len(self.cols)} columns")
+                key = self.cols[key]
 
             if isinstance(key, str):
                 if key not in self.cols:
@@ -1306,6 +1486,8 @@ try:
                 series_obj.metadata = getattr(ret, 'metadata', {}).copy()
                 # print(f'DEBUG __getitem__ returned series_obj metadata: {series_obj.metadata}')
                 series_obj._col_meta = getattr(ret, '_col_meta', {}).copy()
+                if getattr(ret, '_col_widths', None):
+                    series_obj._col_widths = ret._col_widths.copy()
                 return series_obj
             elif isinstance(key, (Series, DataFrame, torch.Tensor)):
                 mask_data = None
@@ -1374,8 +1556,26 @@ try:
                 left_op = self[on_left]
             if on_right:
                 right_op = other[on_right]
+
+            # Security/shape safety guard: fail fast before runtime when contraction dimensions mismatch.
+            def _effective_width(df_obj):
+                cw = getattr(df_obj, '_col_widths', None)
+                if cw and getattr(df_obj, 'cols', None):
+                    return sum(int(cw.get(c, 1)) for c in df_obj.cols)
+                sh = getattr(df_obj, 'shape', None)
+                if sh and len(sh) >= 2 and sh[-1] is not None:
+                    return int(sh[-1])
+                if getattr(df_obj, 'cols', None):
+                    return len(df_obj.cols)
+                return None
+
+            lw = _effective_width(left_op)
+            rw = _effective_width(right_op)
+            if lw is not None and rw is not None and lw != rw:
+                raise ValueError(f"DOT JOIN key width mismatch: left keys have width {lw}, right keys have width {rw}.")
+
             if fx is None:
-                return left_op.__matmul__(right_op)
+                return left_op.__matmul__(right_op.transpose(0, 1))
 
             class Tracer:
 
@@ -1399,8 +1599,20 @@ try:
                 def __sub__(self, other):
                     return Tracer('sub', self, other)
 
+                def __rsub__(self, other):
+                    return Tracer('sub', other, self)
+
+                def __truediv__(self, other):
+                    return Tracer('div', self, other)
+
                 def __pow__(self, other):
                     return Tracer('pow', self, other)
+
+                def __abs__(self):
+                    return Tracer('abs', self)
+
+                def __neg__(self):
+                    return Tracer('neg', self)
 
                 def __radd__(self, other):
                     return Tracer('add', other, self)
@@ -1469,18 +1681,18 @@ try:
                 return left_op.__matmul__(right_op.transpose(0, 1))
             if res.op == 'pow':
                 base = res.left
-                exponent = res.val
+                exponent = res.right if res.val is None else res.val
                 if base.op == 'sub' and exponent == 2:
                     if base.left.op == 'x' and base.right.op == 'y' or (base.left.op == 'y' and base.right.op == 'x'):
-                        return left_op.variadic_op('l2_dist', right_op)
+                        return left_op.variadic_op('sq_l2_dist', right_op)
                 if base.op == 'abs':
                     inner = base.left
                     if inner.op == 'sub' and exponent == 2:
-                        return left_op.variadic_op('l2_dist', right_op)
+                        return left_op.variadic_op('sq_l2_dist', right_op)
             if res.op == 'abs':
                 if res.left.op == 'sub':
                     return left_op.variadic_op('l1_dist', right_op)
-            raise NotImplementedError(f'Unknown dot_join kernel pattern: {res.op}. Currently supported: x*y (matmul), (x-y)**2 (l2_dist).')
+            raise NotImplementedError(f'Unknown dot_join kernel pattern: {res.op}. Currently supported: x*y (matmul), (x-y)**2 (sq_l2_dist).')
 
         def rename(self, columns: Union[dict, list, str]) -> 'DataFrame':
             if isinstance(columns, list):
@@ -1578,29 +1790,180 @@ try:
                 vocab_size = len(self.metadata.get('string_mappings', {}).get(col, []))
                 if vocab_size == 0:
                     vocab_size = 100
-                mock_emb = nn.Embedding(vocab_size, 8)
+                mock_emb = nn.Embedding(vocab_size + 1, 8, padding_idx=0)
                 if source_id:
                     self.ctx.shared_embeddings[source_id] = mock_emb
             idx = self.cols.index(col)
             input_tensor = self._data_tensor[:, idx].long()
             return mock_emb(input_tensor)
 
-        def soft_filter(self, mask: Union[float, 'DataFrame']) -> 'DataFrame':
-            res = super().soft_filter(mask)
+        def soft_filter(self, mask: Union[float, 'DataFrame'], preserve_cols=None) -> 'DataFrame':
+            orig_dtypes = getattr(self, 'metadata', {}).get('original_dtypes', {}) if hasattr(self, 'metadata') else {}
+            preserve_set = set(preserve_cols or ())
+            scale_mask = None
+            if self.cols and (preserve_set or any(orig_dtypes.get(c) in ('string', 'bool') for c in self.cols)):
+                cw = getattr(self, '_col_widths', {}) or {}
+                mask_vec = []
+                any_preserved = False
+                for c in self.cols:
+                    w_c = int(cw.get(c, 1))
+                    is_pres = (c in preserve_set) or (orig_dtypes.get(c) in ('string', 'bool'))
+                    if is_pres:
+                        any_preserved = True
+                    mask_vec.extend([0.0 if is_pres else 1.0] * w_c)
+                if any_preserved:
+                    scale_mask = mask_vec
+            res = super().soft_filter(mask, scale_mask=scale_mask)
             res._col_meta = getattr(self, '_col_meta', {}).copy()
             res.metadata = getattr(self, 'metadata', {}).copy()
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
             return res
 
-        def soft_merge(self, other: DataFrame, weights: Union[torch.Tensor, DataFrame], softmax_dim: Union[int, None]=None) -> DataFrame:
-            return super().soft_merge(other, weights, softmax_dim=softmax_dim)
+        def soft_if(self, true_val, false_val=0.0, is_margin: bool=False, tau: float=1.0) -> DataFrame:
+            res = super().soft_if(true_val, false_val=false_val, is_margin=is_margin, tau=tau)
+            n_rows = self.shape[0] if (getattr(self, 'shape', None) and len(self.shape) >= 1) else None
+            out_w = 1
+            out_cw = None
+            for b in (true_val, false_val):
+                if isinstance(b, DataFrame):
+                    if getattr(b, 'shape', None) and len(b.shape) >= 1 and b.shape[0] is not None:
+                        if n_rows is None or (n_rows == 1 and b.shape[0] > 1):
+                            n_rows = b.shape[0]
+                    b_cw = getattr(b, '_col_widths', None)
+                    bw = sum(b_cw.values()) if b_cw else (b.shape[1] if getattr(b, 'shape', None) and len(b.shape) >= 2 else len(b.cols or []) or 1)
+                    if bw >= out_w:
+                        out_w = bw
+                        if b_cw:
+                            out_cw = b_cw.copy()
+            if out_cw:
+                res._col_widths = out_cw
+            else:
+                res._col_widths = {res.cols[0]: out_w} if res.cols else {}
+            if n_rows is not None or out_w > 0:
+                res.shape = (n_rows, out_w)
+            return res
+
+        def soft_case(self, cond_scores: list, branch_values: list, norm: str='entmax15', alpha=None, is_theta: bool=True, n_iter: int=20) -> DataFrame:
+            res = super().soft_case(cond_scores, branch_values, norm=norm, alpha=alpha, is_theta=is_theta, n_iter=n_iter)
+            n_rows = None
+            for item in list(cond_scores) + list(branch_values):
+                if isinstance(item, DataFrame) and getattr(item, 'shape', None) and len(item.shape) >= 1 and item.shape[0] is not None:
+                    if n_rows is None or (n_rows == 1 and item.shape[0] > 1):
+                        n_rows = item.shape[0]
+            out_w = 1
+            out_cw = None
+            for v in branch_values:
+                if isinstance(v, DataFrame):
+                    v_cw = getattr(v, '_col_widths', None)
+                    vw = sum(v_cw.values()) if v_cw else (v.shape[1] if getattr(v, 'shape', None) and len(v.shape) >= 2 else len(v.cols or []) or 1)
+                    if vw >= out_w:
+                        out_w = vw
+                        if v_cw:
+                            out_cw = v_cw.copy()
+            if out_cw:
+                res._col_widths = out_cw
+            else:
+                res._col_widths = {res.cols[0]: out_w} if res.cols else {}
+            if n_rows is not None or out_w > 0:
+                res.shape = (n_rows, out_w)
+            return res
+
+        def soft_merge(
+            self,
+            other: DataFrame,
+            weights: Union[torch.Tensor, DataFrame],
+            softmax_dim: Union[int, None] = None,
+            right_keys: Union[torch.Tensor, DataFrame, None] = None,
+            metric: str = 'precomputed',
+            norm: Union[str, None] = None,
+            alpha: Union[float, torch.Tensor, DataFrame, None] = None,
+            is_theta: bool = True,
+            dim: int = -1,
+            right_alias: Union[str, None] = None,
+            filter_strings: bool = True,
+            scale_by_dk: bool = False,
+            expose_score: bool = False,
+            blend_right: bool = True,
+            score_col: Union[str, None] = None,
+        ) -> DataFrame:
+            orig_dtypes = getattr(other, 'metadata', {}).get('original_dtypes', {}) if hasattr(other, 'metadata') else {}
+            r_cw = getattr(other, '_col_widths', {}) or {}
+            blend_cols = []
+            blend_indices = []
+            offset = 0
+            if blend_right:
+                for c in (other.cols or []):
+                    w_c = int(r_cw.get(c, 1))
+                    if not (filter_strings and orig_dtypes.get(c) == 'string'):
+                        blend_cols.append(c)
+                        blend_indices.extend(range(offset, offset + w_c))
+                    offset += w_c
+                if filter_strings and not blend_cols and other.cols:
+                    raise ValueError(f"SOFT JOIN right table '{getattr(other, 'db_name', 'other')}' has no numeric/embedded columns to blend.")
+                eff_indices = None if (blend_indices and len(blend_indices) == offset) else (blend_indices if blend_cols else None)
+            else:
+                eff_indices = None
+            score_width = other.shape[0] if (expose_score and getattr(other, 'shape', None) and len(other.shape) >= 1 and other.shape[0] is not None) else None
+            res = super().soft_merge(
+                other,
+                weights,
+                softmax_dim=softmax_dim,
+                right_keys=right_keys,
+                metric=metric,
+                norm=norm,
+                alpha=alpha,
+                is_theta=is_theta,
+                dim=dim,
+                right_alias=right_alias,
+                blend_cols=blend_cols if blend_right else [],
+                blend_indices=eff_indices,
+                scale_by_dk=scale_by_dk,
+                expose_score=expose_score,
+                blend_right=blend_right,
+                score_width=score_width,
+                score_col=score_col,
+            )
+            if res.prev_ops is not None and res.prev_ops.params is not None:
+                res.prev_ops.params['right_alias'] = right_alias
+                res.prev_ops.params['blend_cols'] = blend_cols if blend_right else []
+
+            l_cw = getattr(self, '_col_widths', {}) or {}
+            merged_cw = {}
+            for c in (self.cols or []):
+                merged_cw[c] = int(l_cw.get(c, 1))
+            l_len = len(self.cols or [])
+            if blend_right:
+                src_r_cols = blend_cols if blend_cols else list(other.cols or [])
+                for orig_c, dst_c in zip(src_r_cols, res.cols[l_len:l_len + len(src_r_cols)]):
+                    merged_cw[dst_c] = int(r_cw.get(orig_c, 1))
+            if expose_score:
+                score_c = score_col or '__score__'
+                if score_c not in res.cols and res.cols:
+                    score_c = res.cols[-1]
+                merged_cw[score_c] = int(score_width) if score_width else 1
+            res._col_widths = merged_cw
+
+            l_rows = self.shape[0] if (getattr(self, 'shape', None) and len(self.shape) >= 1) else None
+            total_w = sum(merged_cw.get(c, 1) for c in res.cols)
+            if l_rows is not None or total_w > 0:
+                res.shape = (l_rows, total_w)
+            return res
 
         def unary_op(self, fx: str, **kwargs) -> DataFrame:
-            return super().unary_op(fx, **kwargs)
+            res = super().unary_op(fx, **kwargs)
+            if getattr(self, 'shape', None) is not None:
+                res.shape = self.shape
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
+            return res
 
         def hard_filter(self, threshold: float=0.5) -> 'DataFrame':
             res = super().hard_filter(threshold)
             res._col_meta = getattr(self, '_col_meta', {}).copy()
             res.metadata = getattr(self, 'metadata', {}).copy()
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
             return res
 
         def filter_rows(self, mask: 'DataFrame') -> 'DataFrame':
@@ -1613,6 +1976,8 @@ try:
             res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='filter_rows', func_name='filter_rows', inputs=[self.id, mask.id], params={}), id=_new_id)
             res._col_meta = getattr(self, '_col_meta', {}).copy()
             res.metadata = getattr(self, 'metadata', {}).copy()
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
             return res
 
         def like(self, pattern: str, escape_char: str = None) -> 'DataFrame':
@@ -1979,7 +2344,26 @@ try:
             return self.__class__(ctx=self.ctx, cols=['custom_op_result'], types=[torch.float32], db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='custom_op', func_name='custom_op', inputs=input_ids, params={'op_name': op_name}), id=_new_id)
 
         def variadic_op(self, fx: str, *args: Union[int, float, str, DataFrame], **kwargs) -> DataFrame:
-            return super().variadic_op(fx, *args, **kwargs)
+            res = super().variadic_op(fx, *args, **kwargs)
+            if fx in getattr(ps, '_ELEMENTWISE_UNARY_VARIADIC', ()):
+                if getattr(self, 'shape', None) is not None and getattr(res, 'shape', None) is None:
+                    res.shape = self.shape
+                in_cw = getattr(self, '_col_widths', None)
+                if in_cw and getattr(self, 'cols', None) and getattr(res, 'cols', None) and len(res.cols) == len(self.cols):
+                    res._col_widths = {nc: int(in_cw.get(oc, 1)) for oc, nc in zip(self.cols, res.cols)}
+            elif fx in getattr(ps, '_ELEMENTWISE_BINARY_VARIADIC', ()):
+                rhs = args[0] if args else None
+                if isinstance(rhs, str) and hasattr(self, 'ctx'):
+                    rhs = self.ctx.hash_table.get(rhs, rhs)
+                out_shape, out_width = _broadcast_op_meta(self, rhs)
+                if out_shape is not None and getattr(res, 'shape', None) is None:
+                    res.shape = out_shape
+                in_cw = getattr(self, '_col_widths', None)
+                if in_cw and getattr(self, 'cols', None) and getattr(res, 'cols', None) and len(res.cols) == len(self.cols):
+                    res._col_widths = {nc: int(in_cw.get(oc, 1)) for oc, nc in zip(self.cols, res.cols)}
+                elif out_width > 1 and getattr(res, 'cols', None) and len(res.cols) == out_width:
+                    res._col_widths = {c: 1 for c in res.cols}
+            return res
 
         def _op_internal(self, fx: str, left: Union[int, float, str, DataFrame], right: Union[int, float, str, DataFrame]) -> DataFrame:
             if isinstance(right, str):
@@ -2013,6 +2397,29 @@ try:
                         h -= 2**64
                     left = h
             res = super()._op_internal(fx, left, right)
+            out_shape, out_width = _broadcast_op_meta(left, right)
+            if out_width > 1 and (isinstance(res, Series) or len(getattr(res, 'cols', []) or []) != out_width):
+                base_type = (
+                    right.types[0] if isinstance(right, ps.DF) and getattr(right, 'types', None)
+                    else (left.types[0] if isinstance(left, ps.DF) and getattr(left, 'types', None) else torch.float32)
+                )
+                out_cols = [f'{res.id}_c{i}' for i in range(out_width)]
+                out_types = [base_type] * out_width
+                res = DataFrame(
+                    ctx=res.ctx,
+                    cols=out_cols,
+                    types=out_types,
+                    db_name=res.db_name,
+                    prev_ops=res.prev_ops,
+                    id=res.id,
+                    shape=out_shape,
+                )
+                res._col_widths = {c: 1 for c in out_cols}
+            else:
+                if out_shape is not None and getattr(res, 'shape', None) is None:
+                    res.shape = out_shape
+                if getattr(res, 'cols', None):
+                    res._col_widths = {c: 1 for c in res.cols}
             try:
                 left_val = None
                 right_val = None
@@ -2119,7 +2526,10 @@ try:
                 
             node = ps.IRNode(target_id=_new_id, op_type='binary_op', func_name='torch.matmul', inputs=[self.id, other.id if isinstance(other, ps.DF) else other])
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=self.db_name, prev_ops=node, id=_new_id, shape=new_shape)
+            out_cls = DataFrame if len(new_cols) > 1 else self.__class__
+            res = out_cls(ctx=self.ctx, cols=new_cols, types=new_types, db_name=self.db_name, prev_ops=node, id=_new_id, shape=new_shape)
+            res._col_widths = {c: 1 for c in new_cols} if new_cols else {}
+            return res
 
         def __rmatmul__(self, other: Union[int, float, str]):
             return self._op_internal('torch.matmul', other, self)
@@ -2204,23 +2614,39 @@ try:
             """Applies Dropout."""
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
-            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='dropout', func_name='F.dropout', inputs=[self.id], params={'p': p}), id=_new_id)
+            res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='dropout', func_name='F.dropout', inputs=[self.id], params={'p': p}), id=_new_id, shape=self.shape)
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
+            return res
 
         def softmax(self, dim: int=1) -> DataFrame:
             """Applies Softmax."""
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
-            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='softmax', func_name='F.softmax', inputs=[self.id], params={'dim': dim}), id=_new_id)
+            res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='softmax', func_name='F.softmax', inputs=[self.id], params={'dim': dim}), id=_new_id, shape=self.shape)
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
+            return res
 
         def entmax15(self, dim: int=-1) -> DataFrame:
             """Applies 1.5-entmax."""
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
-            return self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='entmax15', func_name='entmax15', inputs=[self.id], params={'dim': dim}), id=_new_id)
+            res = self.__class__(ctx=self.ctx, cols=self.cols, types=self.types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='entmax15', func_name='entmax15', inputs=[self.id], params={'dim': dim}), id=_new_id, shape=self.shape)
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
+            return res
 
         def entmax(self, dim: int=-1) -> DataFrame:
             """Applies 1.5-entmax alias."""
             return self.entmax15(dim=dim)
+
+        def entmax_elastic(self, coeff, is_theta: bool=True, dim: int=-1, n_iter: int=20) -> DataFrame:
+            """Applies alpha-entmax with static alpha or learnable theta (alpha = 1 + sigmoid(theta))."""
+            res = super().entmax_elastic(coeff, is_theta=is_theta, dim=dim, n_iter=n_iter)
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
+            return res
 
 
 
@@ -2239,8 +2665,250 @@ try:
                 new_types = []
             return self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=self.db_name, prev_ops=ps.IRNode(target_id=_new_id, op_type='view', func_name='view', inputs=[self.id], params={'shape': shape}), id=_new_id)
 
+        def stop_grad(self) -> 'DataFrame':
+            """Detaches gradient flow (Phase 2a `STOP_GRAD(x)`)."""
+            return self.unary_op('stop_grad')
+
+        def grad_reverse(self, alpha: Union[int, float, 'DataFrame'] = 1.0) -> 'DataFrame':
+            """Reverses gradient flow by `-alpha` (Phase 2a `GRAD_REVERSE(x, alpha)`)."""
+            if isinstance(alpha, ps.DF):
+                res = self.variadic_op('grad_reverse', alpha)
+                if getattr(self, 'shape', None) is not None and getattr(res, 'shape', None) is None:
+                    res.shape = self.shape
+                if getattr(self, '_col_widths', None) and getattr(self, 'cols', None) and getattr(res, 'cols', None) and len(res.cols) == len(self.cols):
+                    res._col_widths = {nc: int(self._col_widths.get(oc, 1)) for oc, nc in zip(self.cols, res.cols)}
+                return res
+            return self.unary_op('grad_reverse', alpha=float(alpha))
+
+        def autograd(self, wrt: 'DataFrame') -> 'DataFrame':
+            """Higher-order autograd derivative dy/dx (Phase 2a `GRAD(y, x)`)."""
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            wrt.mk_node(_new_id)
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='autograd',
+                func_name='autograd',
+                inputs=[self.id, wrt.id],
+            )
+            res = self.__class__(
+                ctx=self.ctx,
+                cols=list(wrt.cols),
+                types=list(wrt.types),
+                db_name=self.db_name,
+                prev_ops=node,
+                id=_new_id,
+                shape=getattr(wrt, 'shape', None),
+            )
+            if getattr(wrt, '_col_widths', None):
+                res._col_widths = wrt._col_widths.copy()
+            return res
+
+        def _linalg_op(
+            self,
+            op_name: str,
+            extra_inputs: Optional[list] = None,
+            params: Optional[dict] = None,
+            out_shape: Optional[tuple] = None,
+            out_width: Optional[int] = None,
+        ) -> 'DataFrame':
+            """Emit a Phase 2b linear algebra SSA IR node with tracked shape and width."""
+            _new_id = self.ctx.get_next_id(f'{op_name}_')
+            self.mk_node(_new_id)
+            inputs = [self.id]
+            for inp in (extra_inputs or []):
+                if isinstance(inp, ps.DF):
+                    inp.mk_node(_new_id)
+                    inputs.append(inp.id)
+                else:
+                    inputs.append(inp)
+
+            node_params = dict(params or {})
+            w_int = int(out_width) if isinstance(out_width, int) and out_width > 0 else None
+            if w_int is not None:
+                node_params['out_width'] = w_int
+
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='linalg',
+                func_name=op_name,
+                inputs=inputs,
+                params=node_params,
+            )
+            self.ctx.register_node(node)
+
+            if w_int is not None and 1 < w_int <= 64:
+                out_cols = [f'{_new_id}_c{i}' for i in range(w_int)]
+                col_widths = {c: 1 for c in out_cols}
+            elif w_int is not None and w_int > 64:
+                out_cols = [f'{_new_id}_c0']
+                col_widths = {f'{_new_id}_c0': w_int}
+            else:
+                out_cols = [f'{_new_id}_c0']
+                col_widths = {f'{_new_id}_c0': 1}
+
+            out_cls = DataFrame if len(out_cols) > 1 else self.__class__
+            res = out_cls(
+                ctx=self.ctx,
+                cols=out_cols,
+                types=[torch.float32] * len(out_cols),
+                db_name=_new_id,
+                prev_ops=node,
+                id=_new_id,
+                shape=out_shape,
+            )
+            res._col_widths = col_widths
+            return res
+
+        def _concrete_2d_dims(self) -> tuple[Optional[int], Optional[int]]:
+            sh = getattr(self, 'shape', None)
+            rows = int(sh[0]) if (sh and len(sh) >= 1 and isinstance(sh[0], int) and not isinstance(sh[0], bool) and sh[0] > 0) else None
+            cols = int(sh[1]) if (sh and len(sh) >= 2 and isinstance(sh[1], int) and not isinstance(sh[1], bool) and sh[1] > 0) else None
+            if cols is None:
+                cw = getattr(self, '_col_widths', None)
+                if cw and getattr(self, 'cols', None):
+                    cols = sum(int(cw.get(c, 1)) for c in self.cols)
+                elif getattr(self, 'cols', None) and len(self.cols) > 1:
+                    cols = len(self.cols)
+                elif sh and len(sh) == 1 and isinstance(sh[0], int) and sh[0] > 0:
+                    cols = 1
+            return rows, cols
+
+        def pinv(self, rcond: Any = None) -> 'DataFrame':
+            """Moore-Penrose pseudoinverse `PINV(A[, rcond])`."""
+            rows, cols = self._concrete_2d_dims()
+            out_shape = (cols, rows) if (rows is not None or cols is not None) else None
+            extra = []
+            params = {}
+            if rcond is not None:
+                if isinstance(rcond, ps.DF):
+                    extra.append(rcond)
+                else:
+                    params['rcond'] = float(rcond)
+            return self._linalg_op('pinv', extra_inputs=extra, params=params, out_shape=out_shape, out_width=rows)
+
+        def solve(self, b: 'DataFrame', jitter: Any = 0.0) -> 'DataFrame':
+            """Linear system solver `SOLVE(A, B[, jitter])`."""
+            _, a_cols = self._concrete_2d_dims()
+            if isinstance(b, ps.DF):
+                b_sh = getattr(b, 'shape', None)
+                b_cols = (
+                    int(b_sh[1])
+                    if (b_sh and len(b_sh) >= 2 and isinstance(b_sh[1], int) and not isinstance(b_sh[1], bool) and b_sh[1] > 0)
+                    else _infer_df_width(b)
+                )
+            else:
+                b_sh = getattr(b, 'shape', None)
+                b_cols = int(b_sh[-1]) if (b_sh and len(b_sh) >= 2) else 1
+            out_shape = (a_cols, b_cols)
+            extra = [b]
+            params = {}
+            if isinstance(jitter, ps.DF):
+                extra.append(jitter)
+            elif jitter is not None:
+                params['jitter'] = float(jitter)
+            return self._linalg_op('solve', extra_inputs=extra, params=params, out_shape=out_shape, out_width=b_cols)
+
+        def cholesky(self, jitter: Any = 1e-6) -> 'DataFrame':
+            """Symmetric positive-definite Cholesky factor `CHOLESKY(A[, jitter])`."""
+            rows, cols = self._concrete_2d_dims()
+            n_dim = cols if cols is not None else rows
+            out_shape = (n_dim, n_dim) if n_dim is not None else getattr(self, 'shape', None)
+            extra = []
+            params = {}
+            if isinstance(jitter, ps.DF):
+                extra.append(jitter)
+            elif jitter is not None:
+                params['jitter'] = float(jitter)
+            return self._linalg_op('cholesky', extra_inputs=extra, params=params, out_shape=out_shape, out_width=n_dim)
+
+        def eigh(self, jitter: Any = 0.0) -> 'DataFrame':
+            """Packed symmetric eigendecomposition `[vals, vecs]` of shape `(N, N + 1)`."""
+            rows, cols = self._concrete_2d_dims()
+            n_dim = cols if cols is not None else rows
+            out_shape = (n_dim, n_dim + 1) if n_dim is not None else None
+            out_w = (n_dim + 1) if n_dim is not None else None
+            extra = []
+            params = {}
+            if isinstance(jitter, ps.DF):
+                extra.append(jitter)
+            elif jitter is not None:
+                params['jitter'] = float(jitter)
+            return self._linalg_op('eigh_packed', extra_inputs=extra, params=params, out_shape=out_shape, out_width=out_w)
+
+        def eigh_vals(self, jitter: Any = 0.0) -> 'DataFrame':
+            """Ascending eigenvalues `(N, 1)` of symmetrized `A`."""
+            rows, cols = self._concrete_2d_dims()
+            n_dim = cols if cols is not None else rows
+            out_shape = (n_dim, 1) if n_dim is not None else (None, 1)
+            extra = []
+            params = {}
+            if isinstance(jitter, ps.DF):
+                extra.append(jitter)
+            elif jitter is not None:
+                params['jitter'] = float(jitter)
+            return self._linalg_op('eigh_vals', extra_inputs=extra, params=params, out_shape=out_shape, out_width=1)
+
+        def eigh_vecs(self, jitter: Any = 0.0) -> 'DataFrame':
+            """Orthonormal eigenvectors `(N, N)` of symmetrized `A`."""
+            rows, cols = self._concrete_2d_dims()
+            n_dim = cols if cols is not None else rows
+            out_shape = (n_dim, n_dim) if n_dim is not None else getattr(self, 'shape', None)
+            extra = []
+            params = {}
+            if isinstance(jitter, ps.DF):
+                extra.append(jitter)
+            elif jitter is not None:
+                params['jitter'] = float(jitter)
+            return self._linalg_op('eigh_vecs', extra_inputs=extra, params=params, out_shape=out_shape, out_width=n_dim)
+
+        def logdet(self, jitter: Any = 0.0) -> 'DataFrame':
+            """Log absolute determinant `LOGDET(A[, jitter])` -> `(1,)`."""
+            extra = []
+            params = {}
+            if isinstance(jitter, ps.DF):
+                extra.append(jitter)
+            elif jitter is not None:
+                params['jitter'] = float(jitter)
+            return self._linalg_op('logdet', extra_inputs=extra, params=params, out_shape=(1,), out_width=1)
+
+        def det(self) -> 'DataFrame':
+            """Matrix determinant `DET(A)` -> `(1,)`."""
+            return self._linalg_op('det', out_shape=(1,), out_width=1)
+
+        def trace(self) -> 'DataFrame':
+            """Matrix trace `TRACE(A)` -> `(1,)`."""
+            return self._linalg_op('trace', out_shape=(1,), out_width=1)
+
+        def diag(self) -> 'DataFrame':
+            """Diagonal extraction `(min(R, C), 1)` or diagonal matrix `(N, N)`."""
+            rows, cols = self._concrete_2d_dims()
+            out_shape = None
+            out_width = None
+            if rows is not None and cols is not None:
+                if rows > 1 and cols > 1:
+                    d = min(rows, cols)
+                    out_shape = (d, 1)
+                    out_width = 1
+                else:
+                    n = rows if cols == 1 else cols
+                    out_shape = (n, n)
+                    out_width = n
+            elif rows is None and cols is not None and cols > 1:
+                out_shape = (cols, 1)
+                out_width = 1
+            return self._linalg_op('diag', out_shape=out_shape, out_width=out_width)
+
+        def matrix_transpose(self) -> 'DataFrame':
+            """Matrix transpose `TRANSPOSE(A)` handling unknown row counts safely."""
+            rows, cols = self._concrete_2d_dims()
+            if cols is None and rows is not None:
+                cols = 1
+            out_shape = (cols, rows) if (rows is not None or cols is not None) else None
+            return self._linalg_op('transpose', out_shape=out_shape, out_width=rows)
+
         def __neg__(self) -> DataFrame:
-            return self.op('torch.neg', None)
+            return self.unary_op('torch.neg')
 
         def __lt__(self, other: Union[int, float, str, DataFrame]) -> DataFrame:
             return self._op_internal('torch.lt', self, other)
@@ -2272,7 +2940,7 @@ try:
                 raise RuntimeError("except_ (Left Anti Join) is non-differentiable and only supported in inference mode. Use 'with torch.no_grad():' block.")
             return self.merge(other, on=on, left_on=left_on, right_on=right_on, how='left_anti')
 
-        def merge(self, right: 'DataFrame', on: Union[str, List[str]]=None, left_on=None, right_on=None, how='inner') -> 'DataFrame':
+        def merge(self, right: 'DataFrame', on: Union[str, List[str]]=None, left_on=None, right_on=None, how='inner', suffixes: Tuple[str, str]=('', '_r')) -> 'DataFrame':
             """
             Merge with another DataFrame.
             """
@@ -2292,15 +2960,19 @@ try:
             left_types = list(self.types) if self.types else [torch.float32] * len(left_cols)
             right_cols = list(right.cols) if right.cols else [f'{right.id}_c{i}' for i in range(right.shape[1] if right.shape else 1)]
             right_types = list(right.types) if right.types else [torch.float32] * len(right_cols)
+            rsuffix = suffixes[1] if suffixes and len(suffixes) > 1 and suffixes[1] else '_r'
             final_cols = list(left_cols)
             final_types = list(left_types)
+            right_target_cols = []
             for i, col in enumerate(right_cols):
-                if col not in final_cols:
-                    final_cols.append(col)
-                    final_types.append(right_types[i])
-                else:
-                    final_cols.append(f'{col}_r')
-                    final_types.append(right_types[i])
+                target_col = col
+                if target_col in final_cols:
+                    target_col = f'{col}{rsuffix}'
+                    while target_col in final_cols:
+                        target_col = f'{target_col}_r'
+                final_cols.append(target_col)
+                final_types.append(right_types[i])
+                right_target_cols.append(target_col)
             res = DataFrame(ctx=self.ctx, cols=final_cols, types=final_types, db_name=f'merge({self.db_name},{right.db_name})', prev_ops=self.ctx.ops_log[_new_id], id=_new_id)
             merged_col_widths = getattr(self, '_col_widths', {}).copy()
             if len(self.cols) == 1 and self.shape and len(self.shape) > 1:
@@ -2313,8 +2985,7 @@ try:
             if len(right.cols) == 1 and right.shape and len(right.shape) > 1:
                 right_widths[right.cols[0]] = right.shape[1]
             for i, col in enumerate(right_cols):
-                target_col_name = right_cols[i] if col not in left_cols else f'{col}_r'
-                merged_col_widths[target_col_name] = right_widths.get(col, 1)
+                merged_col_widths[right_target_cols[i]] = right_widths.get(col, 1)
 
             res._col_widths = merged_col_widths
             return res
@@ -2345,7 +3016,11 @@ try:
                 params={}
             )
             self.ctx.register_node(node)
-            return DataFrame(ctx=self.ctx, cols=self.cols, types=self.types, db_name=_new_id, prev_ops=node, id=_new_id, shape=(None, self.shape[1] if self.shape else None))
+            col_dim = self.shape[1] if (self.shape and len(self.shape) > 1 and self.shape[1] is not None) else len(self.cols)
+            res = DataFrame(ctx=self.ctx, cols=self.cols, types=self.types, db_name=_new_id, prev_ops=node, id=_new_id, shape=(None, col_dim))
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
 
         def get_embedding(self, dim: int = 8) -> 'DataFrame':
             """ Retrieves the nn.Embedding layer output for this column. """
@@ -2357,7 +3032,7 @@ try:
             if hasattr(self, 'metadata') and 'string_mappings' in self.metadata:
                 mappings = self.metadata['string_mappings'].get(col)
                 if mappings is not None:
-                    num_emb = len(mappings)
+                    num_emb = len(mappings) + 1
                     
             _new_id = self.ctx.get_next_id('emb_')
             self.mk_node(_new_id)
@@ -2395,6 +3070,79 @@ try:
             self.ctx.register_node(node)
             
             return DataFrame(ctx=self.ctx, cols=[f"{col}_int"], types=[torch.int64], db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+
+        def scale_transform(self, mode: str, value: Any) -> 'DataFrame':
+            """
+            Scaler-agnostic BDMC coordinate-space conversion bound to this column's active
+            conditioning transform T_norm:
+              - 'scale_val':      raw physical point   -> M_norm point   (v - mu) / sigma
+              - 'scale_spread':   raw physical spread  -> M_norm spread  s / sigma
+              - 'unscale_val':    M_norm point         -> raw physical   z * sigma + mu
+              - 'unscale_spread': M_norm spread        -> raw physical   w * sigma
+
+            Fail-fast contract: `unscale_val` / `unscale_spread` raise
+            `ValueError("Unable to unscale column '<col>'")` during SSA compilation if
+            no invertible scaling transform exists for this column.
+            """
+            mode_l = str(mode).strip().lower()
+            if mode_l not in ('scale_val', 'scale_spread', 'unscale_val', 'unscale_spread'):
+                raise ValueError(f"Unsupported scale_transform mode '{mode}'")
+            if len(self.cols) != 1:
+                raise ValueError(
+                    f"{mode_l.upper()}(col, value) requires a single-column reference, got {len(self.cols)} columns ({self.cols})"
+                )
+            col = self.cols[0]
+            _new_id = self.ctx.get_next_id('st_')
+            self.mk_node(_new_id)
+
+            has_sym_val = hasattr(value, 'ctx') and hasattr(value, 'id')
+            if has_sym_val:
+                value.mk_node(_new_id)
+                inputs = [self.id, value.id]
+                params = {
+                    'mode': mode_l,
+                    'col_name': col,
+                    'has_sym_val': True,
+                    'literal_val': None,
+                }
+                out_shape = value.shape if getattr(value, 'shape', None) else (1,)
+                out_cols = list(value.cols) if getattr(value, 'cols', None) else [f"{col}_{mode_l}"]
+                out_types = [torch.float32] * len(out_cols)
+            else:
+                try:
+                    lit_val = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"{mode_l.upper()}(col, value) expects a numeric literal or symbolic tensor, got {type(value).__name__}"
+                    ) from exc
+                inputs = [self.id]
+                params = {
+                    'mode': mode_l,
+                    'col_name': col,
+                    'has_sym_val': False,
+                    'literal_val': lit_val,
+                }
+                out_shape = (1,)
+                out_cols = [f"{col}_{mode_l}"]
+                out_types = [torch.float32]
+
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='scale_transform',
+                func_name=mode_l,
+                inputs=inputs,
+                params=params,
+            )
+            self.ctx.register_node(node)
+            return DataFrame(
+                ctx=self.ctx,
+                cols=out_cols,
+                types=out_types,
+                db_name=_new_id,
+                prev_ops=node,
+                id=_new_id,
+                shape=out_shape,
+            )
 
 
         def set_index(self, keys):
@@ -2643,6 +3391,41 @@ try:
             super().__init__(*args, **kwargs)
             if len(self.cols) > 1:
                 raise ValueError('Series must have exactly one column')
+
+    def eye(n: Union[int, float], ctx: ps.CTX) -> DataFrame:
+        """Create a symbolic `(N, N)` identity matrix node on the active model device."""
+        if isinstance(n, bool) or (isinstance(n, float) and not n.is_integer()):
+            raise ValueError(f"EYE(n) expects a positive integer size, got {n}")
+        n_int = int(n)
+        if n_int < 1:
+            raise ValueError(f"EYE(n) expects n >= 1, got {n_int}")
+        _new_id = ctx.get_next_id('eye_')
+        node = ps.IRNode(
+            target_id=_new_id,
+            op_type='linalg',
+            func_name='eye',
+            inputs=[],
+            params={'n': n_int, 'out_width': n_int},
+        )
+        ctx.register_node(node)
+        if n_int <= 64:
+            out_cols = [f'{_new_id}_c{i}' for i in range(n_int)]
+            col_widths = {c: 1 for c in out_cols}
+        else:
+            out_cols = [f'{_new_id}_c0']
+            col_widths = {f'{_new_id}_c0': n_int}
+        res = DataFrame(
+            ctx=ctx,
+            cols=out_cols,
+            types=[torch.float32] * len(out_cols),
+            db_name=_new_id,
+            prev_ops=node,
+            id=_new_id,
+            shape=(n_int, n_int),
+        )
+        res._col_widths = col_widths
+        ctx.hash_table[_new_id] = res
+        return res
 
     def addmm(input: DataFrame, mat1: DataFrame, mat2: DataFrame, beta=1, alpha=1) -> DataFrame:
         """

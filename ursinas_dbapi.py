@@ -16,20 +16,8 @@ class UrsinasCursor:
     The cursor bridges the execution of symbolic `ursinasql` logic to concrete 
     data representations (pandas DataFrame, pyarrow Table, or numpy arrays).
     
-    Examples:
-        ```python
-        import ursinas_dbapi as db
-        
-        conn = db.connect(":memory:")
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM my_table")
-        
-        # Fetch directly as pandas DataFrame
-        df = cur.get_dataframe()
-        
-        # Or fetch standard tuples
-        rows = cur.fetchall()
-        ```
+    See verified pytest usage example `layer1.pep249_quickstart` in
+    `tests/docs_examples/test_doc_layer1_quickstart_and_ml.py`.
     """
     def __init__(self, connection):
         self.connection = connection
@@ -43,6 +31,22 @@ class UrsinasCursor:
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         self.close()
         return False
+
+    @property
+    def last_optimized_query(self):
+        """
+        Returns the simplified, constant-folded SQL query executed by UrsinaSQL.
+        Can be accessed as a property (`cur.last_optimized_query`) or called as a method (`cur.last_optimized_query()`).
+        """
+        if self._closed:
+            raise Exception("Cursor is closed.")
+        if hasattr(self, "connection") and hasattr(self.connection, "last_optimized_query"):
+            return self.connection.last_optimized_query
+        return None
+
+    def get_last_optimized_query(self):
+        """Returns the simplified, constant-folded SQL query executed by UrsinaSQL."""
+        return self.last_optimized_query
 
     def execute(self, operation: str, skip_lark: bool = False) -> "UrsinasCursor":
         if self._closed:
@@ -147,6 +151,25 @@ class UrsinasCursor:
         """Alias for explain_prediction."""
         return self.explain_prediction(*args, **kwargs)
 
+    def _run_unwrap_domain(self, fn):
+        try:
+            return fn()
+        except ValueError as exc:
+            from ursina_sql.fol_domains import DomainViolationError
+
+            if isinstance(exc.__cause__, DomainViolationError):
+                raise exc.__cause__ from None
+            raise
+
+    def to_pandas(self):
+        df = self.get_dataframe()
+        if hasattr(df, 'to_pandas'):
+            return self._run_unwrap_domain(df.to_pandas)
+        import pandas as pd
+        if isinstance(df, pd.DataFrame):
+            return df
+        raise AttributeError(f"Result object '{type(df).__name__}' has no to_pandas method.")
+
     def fetchall(self) -> List[Tuple]:
         if self._closed:
             raise Exception("Cursor is closed.")
@@ -155,7 +178,7 @@ class UrsinasCursor:
         
         import pandas as pd
         if hasattr(self._result_df, 'to_pandas'):
-            df = self._result_df.to_pandas()
+            df = self._run_unwrap_domain(self._result_df.to_pandas)
         elif isinstance(self._result_df, pd.DataFrame):
             df = self._result_df
         else:
@@ -173,7 +196,7 @@ class UrsinasCursor:
             
         import pandas as pd
         if hasattr(self._result_df, 'to_pandas'):
-            df = self._result_df.to_pandas()
+            df = self._run_unwrap_domain(self._result_df.to_pandas)
         elif isinstance(self._result_df, pd.DataFrame):
             df = self._result_df
         else:
@@ -199,7 +222,7 @@ class UrsinasCursor:
             
         import pandas as pd
         if hasattr(self._result_df, 'to_pandas'):
-            df = self._result_df.to_pandas()
+            df = self._run_unwrap_domain(self._result_df.to_pandas)
         elif isinstance(self._result_df, pd.DataFrame):
             df = self._result_df
         else:
@@ -285,21 +308,8 @@ class UrsinasConnection:
     Manages the `URSINASQLContext`, catalogues, and session-level data frame 
     registrations. Connections can be in-memory or backed by a persistent `dsql_storage` catalog.
     
-    Examples:
-        ```python
-        import ursinas_dbapi as db
-        import pandas as pd
-        
-        conn = db.connect("my_database")
-        
-        # Register a local pandas dataframe into the SQL context
-        df = pd.DataFrame({"id": [1, 2], "val": [100, 200]})
-        conn.register("local_table", df)
-        
-        # Query using the connection directly
-        cur = conn.execute("SELECT * FROM local_table")
-        print(cur.fetchall())
-        ```
+    See verified pytest usage examples `layer1.pep249_quickstart` and
+    `layer1.zero_copy_ingestion` in `tests/docs_examples/test_doc_layer1_quickstart_and_ml.py`.
     """
     def __init__(self, database_name: str = ":memory:", context: Optional[Any] = None):
         self.database = database_name
@@ -412,6 +422,22 @@ class UrsinasConnection:
                 self._inner_connection.close()
             self._closed = True
 
+    @property
+    def last_optimized_query(self):
+        """
+        Returns the simplified, constant-folded SQL query executed by UrsinaSQL.
+        Can be accessed as a property (`conn.last_optimized_query`) or called as a method (`conn.last_optimized_query()`).
+        """
+        if self._closed:
+            raise Exception("Connection is closed.")
+        if hasattr(self, "_inner_connection") and hasattr(self._inner_connection, "last_optimized_query"):
+            return self._inner_connection.last_optimized_query
+        return None
+
+    def get_last_optimized_query(self):
+        """Returns the simplified, constant-folded SQL query executed by UrsinaSQL."""
+        return self.last_optimized_query
+
 def connect(database: str = ":memory:", context: Optional[Any] = None) -> UrsinasConnection:
     """
     Connect to a local UrsinaSQL database or spin up an in-memory session.
@@ -425,14 +451,8 @@ def connect(database: str = ":memory:", context: Optional[Any] = None) -> Ursina
     Returns:
         UrsinasConnection: A managed connection object to execute queries.
         
-    Examples:
-        ```python
-        import ursinas_dbapi as db
-        
-        # In-memory execution
-        conn = db.connect()
-        conn.execute("OPTIMIZED TABLE weights(dim=128)")
-        ```
+    See verified pytest usage example `layer1.pep249_quickstart` in
+    `tests/docs_examples/test_doc_layer1_quickstart_and_ml.py`.
     """
     return UrsinasConnection(database, context=context)
 

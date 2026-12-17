@@ -1,0 +1,55 @@
+cff-version: 1.2.0
+title: "UrsinaSQL"
+message: "If you use UrsinaSQL in academic or engineering work, please cite both this software release and the accompanying Zenodo papers/replication bundle."
+type: software
+version: "0.1.0"
+date-released: "2026-12-17"
+authors:
+  - family-names: "Limantara"
+    given-names: "Filo"
+repository-code: "https://github.com/filo-limantara/ursinasql"
+url: "https://ursinasql-docs.pages.dev/"
+license-url: "https://github.com/filo-limantara/ursinasql/blob/main/LICENSE.md"
+abstract: >-
+  UrsinaSQL (Unified Relational System for Intelligent Neuro-symbolic Analytics
+  and Semantic Query Language) is a declarative neuro-symbolic SQL dialect and
+  PyTorch Ahead-Of-Time relational compiler featuring Differentiable Data
+  Independence (DDI), First-Order Logic (FOL), and Bounded Higher-Order Logic
+  (HOL) over a 3-Plane Micro-Kernel architecture.
+keywords:
+  - neuro-symbolic-ai
+  - differentiable-programming
+  - pytorch
+  - sql-compiler
+  - first-order-logic
+  - higher-order-logic
+# Phase 1 placeholders — replaced with minted Zenodo production DOIs in Phase 2
+identifiers:
+  - type: doi
+    value: "TBD_ZENODO_REPLICATION_DOI"
+    description: "Replication Bundle on Zenodo (Phase 2 placeholder)"
+references:
+  - type: article
+    title: "UrsinaSQL Paper 1: Knives vs. Scissors — Closed LL(1) Relational Grammar for Autonomous Neural Synthesis"
+    authors:
+      - family-names: "Limantara"
+        given-names: "Filo"
+    doi: "TBD_ZENODO_PAPER1_DOI"
+  - type: article
+    title: "UrsinaSQL Paper 2: Differentiable Data Independence"
+    authors:
+      - family-names: "Limantara"
+        given-names: "Filo"
+    doi: "TBD_ZENODO_PAPER2_DOI"
+  - type: article
+    title: "UrsinaSQL Paper 3: Static Single Assignment Relational Compiler"
+    authors:
+      - family-names: "Limantara"
+        given-names: "Filo"
+    doi: "TBD_ZENODO_PAPER3_DOI"
+  - type: article
+    title: "UrsinaSQL Paper 4: TabSurv-60 Empirical Multi-Model Benchmark"
+    authors:
+      - family-names: "Limantara"
+        given-names: "Filo"
+    doi: "TBD_ZENODO_PAPER4_DOI"

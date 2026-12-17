@@ -198,6 +198,34 @@ try:
         """Applies fast closed-form 1.5-entmax mapping over dimension dim."""
         return Entmax15Function.apply(arr, dim)
 
+    def _align_alpha_for_z(alpha: torch.Tensor, z_shape: tuple, dim: int) -> torch.Tensor:
+        """Align scalar or tensor alpha to broadcast cleanly along z_shape except axis dim."""
+        z_ndim = len(z_shape)
+        if alpha.numel() == 1:
+            return alpha.reshape((1,) * z_ndim)
+        if alpha.ndim == z_ndim - 1 and tuple(alpha.shape) == tuple(z_shape[:dim] + z_shape[dim + 1:]):
+            return alpha.unsqueeze(dim)
+        a = alpha
+        while a.ndim < z_ndim:
+            a = a.unsqueeze(0)
+        return a
+
+    def _reduce_grad_alpha(grad_alpha_z: torch.Tensor, orig_shape: tuple, z_shape: tuple, dim: int) -> torch.Tensor:
+        """Reduce per-element alpha gradients back to alpha's original tensor shape."""
+        g = grad_alpha_z.sum(dim=dim, keepdim=True)
+        if orig_shape == ():
+            return g.sum()
+        if len(orig_shape) == len(z_shape) - 1 and tuple(orig_shape) == tuple(z_shape[:dim] + z_shape[dim + 1:]):
+            g_sq = g.squeeze(dim)
+            return g_sq
+        extra = g.ndim - len(orig_shape)
+        if extra > 0:
+            g = g.sum(dim=tuple(range(extra)))
+        for axis, sz in enumerate(orig_shape):
+            if sz == 1 and g.shape[axis] != 1:
+                g = g.sum(dim=axis, keepdim=True)
+        return g
+
     class EntmaxBisectFunction(torch.autograd.Function):
         """
         Arbitrary alpha-entmax with bisection search and exact analytical derivatives
@@ -206,33 +234,58 @@ try:
 
         @staticmethod
         @torch.compiler.disable(recursive=False)
-        def forward(ctx, z, alpha, dim=-1, n_iter=12):
+        def forward(ctx, z, alpha, dim=-1, n_iter=20):
             if not isinstance(alpha, torch.Tensor):
                 alpha = torch.tensor(float(alpha), dtype=z.dtype, device=z.device)
+            else:
+                alpha = alpha.to(device=z.device, dtype=z.dtype)
+            orig_dim = dim
+            dim = dim % z.ndim
             ctx.dim = dim
-            orig_shape = z.shape
-            if dim != -1 and dim != z.ndim - 1:
+            ctx.alpha_orig_shape = tuple(alpha.shape)
+
+            if z.shape[dim] == 1:
+                p = torch.ones_like(z)
+                ctx.save_for_backward(p, alpha)
+                return p
+
+            alpha_view = _align_alpha_for_z(alpha, tuple(z.shape), dim)
+            target_bcast_shape = list(z.shape)
+            target_bcast_shape[dim] = 1
+            alpha_exp = alpha_view.expand(tuple(target_bcast_shape))
+
+            if dim != z.ndim - 1:
                 z_t = z.transpose(dim, -1)
+                a_t = alpha_exp.transpose(dim, -1)
                 transposed = True
             else:
                 z_t = z
+                a_t = alpha_exp
                 transposed = False
+
+            orig_shape = z_t.shape
             flat_z = z_t.reshape(-1, orig_shape[-1])
+            flat_a = a_t.reshape(-1, 1).clamp(min=1.0001, max=2.0)
             d = flat_z.shape[-1]
-            inv_alpha_minus_1 = 1.0 / (alpha.clamp(min=1.0001) - 1.0)
+            inv_alpha_minus_1 = 1.0 / (flat_a - 1.0)
+
+            # Shift by row maximum for fp32 numerical stability; exact bounds on shifted tau
             z_max = torch.max(flat_z, dim=-1, keepdim=True)[0]
+            z_shift = flat_z - z_max
             d_tensor = torch.as_tensor(d, dtype=z.dtype, device=z.device)
-            tau_lo = z_max - d_tensor ** (alpha.clamp(min=1.0001, max=2.0) - 1.0) * inv_alpha_minus_1
-            tau_hi = z_max
+            tau_lo = -inv_alpha_minus_1
+            tau_hi = -(d_tensor ** (-(flat_a - 1.0))) * inv_alpha_minus_1
+
             for _ in range(n_iter):
                 tau_mid = (tau_lo + tau_hi) * 0.5
-                p = torch.clamp((alpha - 1.0) * (flat_z - tau_mid), min=0.0) ** inv_alpha_minus_1
+                p = torch.clamp((flat_a - 1.0) * (z_shift - tau_mid), min=0.0) ** inv_alpha_minus_1
                 sum_p = torch.sum(p, dim=-1, keepdim=True)
                 mask = sum_p > 1.0
                 tau_lo = torch.where(mask, tau_mid, tau_lo)
                 tau_hi = torch.where(mask, tau_hi, tau_mid)
+
             tau = (tau_lo + tau_hi) * 0.5
-            p = torch.clamp((alpha - 1.0) * (flat_z - tau), min=0.0) ** inv_alpha_minus_1
+            p = torch.clamp((flat_a - 1.0) * (z_shift - tau), min=0.0) ** inv_alpha_minus_1
             p = p / torch.sum(p, dim=-1, keepdim=True).clamp(min=1e-12)
             p = p.reshape(orig_shape)
             if transposed:
@@ -244,25 +297,50 @@ try:
         def backward(ctx, grad_output):
             p, alpha = ctx.saved_tensors
             dim = ctx.dim
+            if p.shape[dim] == 1:
+                grad_z = torch.zeros_like(grad_output)
+                grad_a = torch.zeros_like(alpha) if ctx.needs_input_grad[1] else None
+                return (grad_z, grad_a, None, None)
+
+            alpha_view = _align_alpha_for_z(alpha, tuple(p.shape), dim).clamp(min=1.0001, max=2.0)
             mask = p > 0.0
-            factor = torch.where(mask, p ** (2.0 - alpha), torch.zeros_like(p))
+            factor = torch.where(mask, p ** (2.0 - alpha_view), torch.zeros_like(p))
             sum_factor = torch.sum(factor, dim=dim, keepdim=True).clamp(min=1e-12)
             v = grad_output * factor
             v_bar = torch.sum(v, dim=dim, keepdim=True) / sum_factor
             grad_z = factor * (grad_output - v_bar)
-            a_minus_1 = (alpha - 1.0).clamp(min=1e-06)
-            log_p = torch.where(mask, torch.log(p.clamp(min=1e-20)), torch.zeros_like(p))
-            u = torch.where(mask, p * (1.0 - a_minus_1 * log_p) / a_minus_1 ** 2, torch.zeros_like(p))
-            sum_u = torch.sum(u, dim=dim, keepdim=True)
-            dp_dalpha = u - factor * (sum_u / sum_factor)
-            grad_alpha = torch.sum(grad_output * dp_dalpha)
+
+            grad_alpha = None
+            if ctx.needs_input_grad[1]:
+                a_minus_1 = (alpha_view - 1.0).clamp(min=1e-06)
+                log_p = torch.where(mask, torch.log(p.clamp(min=1e-20)), torch.zeros_like(p))
+                u = torch.where(mask, p * (1.0 - a_minus_1 * log_p) / a_minus_1 ** 2, torch.zeros_like(p))
+                sum_u = torch.sum(u, dim=dim, keepdim=True)
+                dp_dalpha = u - factor * (sum_u / sum_factor)
+                grad_alpha = _reduce_grad_alpha(grad_output * dp_dalpha, ctx.alpha_orig_shape, tuple(p.shape), dim)
             return (grad_z, grad_alpha, None, None)
 
-    def entmax_bisect(z, alpha=1.5, dim=-1, n_iter=12):
+    def entmax_bisect(z, alpha=1.5, dim=-1, n_iter=20):
         """Computes entmax for arbitrary alpha in (1.0, 2.0] via bisection root-finding."""
         if not isinstance(alpha, torch.Tensor):
             alpha = torch.tensor(float(alpha), dtype=z.dtype, device=z.device)
         return EntmaxBisectFunction.apply(z, alpha, dim, n_iter)
+
+    def entmax_elastic(z, coeff, is_theta=True, dim=-1, n_iter=20):
+        """
+        Functional ElasticEntmax projection:
+        - When is_theta=True: coeff is an unconstrained logit tensor/float -> alpha = 1.0 + sigmoid(coeff) in (1, 2).
+        - When is_theta=False: coeff is a static alpha clamped to [1.0001, 2.0].
+        """
+        if is_theta:
+            c_tensor = coeff if isinstance(coeff, torch.Tensor) else torch.tensor(float(coeff), dtype=z.dtype, device=z.device)
+            alpha = 1.0 + torch.sigmoid(c_tensor.to(device=z.device, dtype=z.dtype))
+        else:
+            if isinstance(coeff, torch.Tensor):
+                alpha = coeff.to(device=z.device, dtype=z.dtype).clamp(min=1.0001, max=2.0)
+            else:
+                alpha = float(max(1.0001, min(2.0, float(coeff))))
+        return entmax_bisect(z, alpha=alpha, dim=dim, n_iter=n_iter)
 
     class ElasticEntmax(nn.Module):
         """
@@ -273,7 +351,7 @@ try:
         Penalty: gamma * [ l1 * (2 - alpha) + l2 * (2 - alpha)^2 ]
         """
 
-        def __init__(self, init_alpha=1.5, gamma=0.01, l1=0.5, l2=0.5):
+        def __init__(self, init_alpha=1.5, gamma=0.01, l1=0.5, l2=0.5, n_iter=20):
             super().__init__()
             prob = init_alpha - 1.0
             prob = max(0.0001, min(1.0 - 0.0001, prob))
@@ -282,18 +360,34 @@ try:
             self.gamma = gamma
             self.l1 = l1
             self.l2 = l2
+            self.n_iter = n_iter
 
         @property
         def alpha(self):
             return 1.0 + torch.sigmoid(self.theta)
 
         def forward(self, z, dim=-1):
-            return EntmaxBisectFunction.apply(z, self.alpha, dim, 12)
+            return EntmaxBisectFunction.apply(z, self.alpha, dim, self.n_iter)
 
         def penalty(self):
             """ElasticNet penalty anchored at 2.0 (Sparsemax)."""
             dist = 2.0 - self.alpha
             return self.gamma * (self.l1 * dist + self.l2 * dist ** 2)
+
+    def apply_normalizer(z, norm_type='entmax15', alpha=None, is_theta=True, dim=-1, n_iter=20):
+        """Unified dispatcher across softmax, 1.5-entmax, and static/learnable alpha-entmax."""
+        nt = (norm_type or 'entmax15').lower()
+        if nt in ('entmax15', 'entmax', '1.5entmax', '1.5_entmax'):
+            return entmax15(z, dim=dim)
+        if nt in ('softmax', 'stable_softmax'):
+            return stable_softmax(z, dim=dim)
+        if nt == 'fast_softmax':
+            return fast_softmax(z, dim=dim)
+        if nt in ('elastic', 'entmax_elastic', 'entmax_bisect'):
+            if alpha is None:
+                return entmax15(z, dim=dim)
+            return entmax_elastic(z, alpha, is_theta=is_theta, dim=dim, n_iter=n_iter)
+        raise ValueError(f"Unknown normalizer '{norm_type}'. Expected one of: entmax15, softmax, elastic.")
 
     def entmax(z, dim=-1, alpha=None):
         """
