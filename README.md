@@ -182,9 +182,15 @@ monotonic_out = mmft(x_input)
 print("Monotonic Prediction:\n", monotonic_out)
 ```
 
-#### 2.6 Release v0.1.0 Wheel Bundle, Documentation & Preprints
+#### 2.6 Release v0.1.1 PyPI Install, Offline Wheel Bundle, Documentation & Preprints
 
-Install the self-contained 6-wheel `v0.1.0` bundle from [GitHub Releases v0.1.0](https://github.com/filo-limantara/ursinasql/releases/tag/v0.1.0) and verify cryptographic integrity first:
+Install directly via PyPI:
+
+```bash
+pip install ursinasql==0.1.1
+```
+
+Or install the self-contained 6-wheel `v0.1.1` offline bundle from [GitHub Releases v0.1.1](https://github.com/filo-limantara/ursinasql/releases/tag/v0.1.1) and verify cryptographic integrity first:
 
 ```bash
 # 1. Verify wheel checksums against the release SHA256SUMS.txt ledger
@@ -194,14 +200,14 @@ sha256sum -c SHA256SUMS.txt
 pip install --no-deps \
   solidthon-0.1.0-py3-none-any.whl \
   solidtm-0.1.0-py3-none-any.whl \
-  ursinas_core-0.1.0-py3-none-any.whl \
-  ursina_torch-0.1.0-py3-none-any.whl \
+  ursinas_core-0.1.1-py3-none-any.whl \
+  ursina_torch-0.1.1-py3-none-any.whl \
   ursirag-0.2.0-py3-none-any.whl \
-  ursinasql-0.1.0-py3-none-any.whl
+  ursinasql-0.1.1-py3-none-any.whl
 ```
 
 * **Documentation (Dual-Mode):** [User Reference](https://ursinasql-docs.pages.dev/) | [LLM Compact Context (`llms.txt`)](https://ursinasql-docs.pages.dev/llms.txt) | [Full Language Manual (`llms-full.txt`)](https://ursinasql-docs.pages.dev/llms-full.txt)
-* **Interactive Colab Suite (5 Self-Contained Zero-Key Notebooks):**
+* **Interactive Colab Suite (6 Self-Contained Zero-Key Notebooks):**
 
 | Track | Notebook | Colab Launch |
 |---|---|---|
@@ -210,16 +216,17 @@ pip install --no-deps \
 | 02 · Multi-Family ML & Systems Speed | `notebooks/02_ml_180_models_and_systems_speed.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/02_ml_180_models_and_systems_speed.ipynb) |
 | 03 · FOL, Bounded HOL & Fuzzy Logic | `notebooks/03_fol_hol_and_fuzzy_logic.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/03_fol_hol_and_fuzzy_logic.ipynb) |
 | 04 · UrsiRAG & Live Feedback | `notebooks/04_ursirag_and_live_feedback.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/04_ursirag_and_live_feedback.ipynb) |
+| 05 · DuckDB 2.0.1 60-Query Parity & Latency *(60/60 exact parity · 38/60 warm GPU wins on Colab T4)* | `notebooks/05_duckdb_60q_parity_and_latency.ipynb` | [Open in Colab](https://colab.research.google.com/github/filo-limantara/ursinasql/blob/main/notebooks/05_duckdb_60q_parity_and_latency.ipynb) |
 
-* **Zenodo Preprints & Replication Bundle (Phase 2 Placeholders):**
+* **Zenodo Preprints & Replication Bundle:**
 
-| Artifact | DOI Placeholder |
+| Artifact | Zenodo DOI |
 |---|---|
-| Paper 1 — Knives vs. Scissors | `TBD_ZENODO_PAPER1_DOI` |
-| Paper 2 — Differentiable Data Independence | `TBD_ZENODO_PAPER2_DOI` |
-| Paper 3 — SSA Relational Compiler | `TBD_ZENODO_PAPER3_DOI` |
-| Paper 4 — TabSurv-60 Benchmark | `TBD_ZENODO_PAPER4_DOI` |
-| Replication & Audit Bundle | `TBD_ZENODO_REPLICATION_DOI` |
+| Paper 1 — Knives vs. Scissors | [10.5281/zenodo.25319924](https://doi.org/10.5281/zenodo.25319924) |
+| Paper 2 — Differentiable Data Independence | [10.5281/zenodo.25319928](https://doi.org/10.5281/zenodo.25319928) |
+| Paper 3 — SSA Relational Compiler | [10.5281/zenodo.25319936](https://doi.org/10.5281/zenodo.25319936) |
+| Paper 4 — TabSurv-60 Benchmark | [10.5281/zenodo.25319940](https://doi.org/10.5281/zenodo.25319940) |
+| Replication & Audit Bundle | [10.5281/zenodo.25319944](https://doi.org/10.5281/zenodo.25319944) |
 
 ### 3. Architectural Blueprint
 

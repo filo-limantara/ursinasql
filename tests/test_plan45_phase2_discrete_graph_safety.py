@@ -290,7 +290,7 @@ def test_discrete_define_domain_and_schema_sibling_grad_safety():
     )
     assert ul.parse_sql(sql) is not None
     res = conn.execute(sql, skip_lark=False).fetchdf()
-    assert res["age"].to_tensor().detach().flatten().tolist() == [0.0, 0.0, 45.0, 58.0]
+    assert res["age"].to_tensor().detach().flatten().tolist() == [45.0, 58.0]
     assert (
         res["age"].to_tensor().detach().flatten().tolist()
         == res_ref["age"].to_tensor().detach().flatten().tolist()

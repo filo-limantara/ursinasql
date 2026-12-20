@@ -722,6 +722,8 @@ class URSINASQLConnection:
         self.context = context
         self._last_query = None
         self._last_optimized_query = None
+        self._inference_plan_cache = {}
+        self._gpu_tensor_cache = {}
 
     @property
     def last_optimized_query(self):
@@ -731,6 +733,181 @@ class URSINASQLConnection:
     def get_last_optimized_query(self):
         """Returns the simplified, constant-folded SQL query executed by UrsinaSQL."""
         return self._last_optimized_query
+
+    def _is_inference_cache_eligible(self, query: str, full_context: dict) -> bool:
+        if self.context.catalog is not None:
+            return False
+        q_up = query.upper()
+        for bad_kw in ("RAND(", "RANDOM(", "CONFIG", "WITH PARAMETERS", "OPTIMIZED", "SOFT ", "SEARCH(", "DEFINE ", "LET "):
+            if bad_kw in q_up:
+                return False
+        from .optimizer import _object_requires_grad
+        for k, v in full_context.items():
+            if k.startswith("_"):
+                continue
+            if _object_requires_grad(v):
+                return False
+        # Skip if any user UDF/UDAF/UDWF name appears in query
+        for fn_name in getattr(self.context, "functions", {}):
+            if fn_name and fn_name.upper() in q_up:
+                return False
+        return True
+
+    def _prune_transient_ir(self, full_context: dict) -> None:
+        ctx = getattr(self.context, "ctx", None)
+        if ctx is None or not hasattr(ctx, "ops_log"):
+            return
+        if len(ctx.ops_log) <= 64:
+            return
+        from .optimizer import _object_requires_grad
+        if any(_object_requires_grad(v) for k, v in full_context.items() if not k.startswith("_")):
+            return
+        keep_ids = set()
+        for df_obj in self.context.data_frames.values():
+            uid = getattr(df_obj, "id", None)
+            if uid is not None:
+                keep_ids.add(uid)
+            dbn = getattr(df_obj, "db_name", None)
+            if dbn is not None:
+                keep_ids.add(dbn)
+        for uid in list(ctx.ops_log.keys()):
+            if uid not in keep_ids:
+                del ctx.ops_log[uid]
+        if hasattr(ctx, "hash_table"):
+            for uid in list(ctx.hash_table.keys()):
+                if uid not in keep_ids:
+                    del ctx.hash_table[uid]
+        if hasattr(ctx, "exec_locals"):
+            keep_names = set(self.context.data_frames.keys()) | keep_ids
+            for uid in list(ctx.exec_locals.keys()):
+                if uid not in keep_names:
+                    del ctx.exec_locals[uid]
+
+    def _run_cached_inference_plan(self, entry: dict):
+        import torch
+        from ursina_torch.dataframe.core import DataFrame as PPDataFrame
+        model = entry["compiled_model"]
+        forward_kwargs = {}
+        for kw_name, kind, ref in entry["input_binding_specs"]:
+            if kind == "table":
+                df_live = self.context.data_frames.get(ref)
+                if df_live is None:
+                    return None
+                t = getattr(df_live, "_data_tensor", None)
+                if t is None:
+                    return None
+                # Invalidate if table was re-registered (new DataFrame/tensor object or shape)
+                exp_meta = entry["table_fingerprints"].get(ref)
+                if exp_meta is None or id(df_live) != exp_meta[0] or tuple(t.shape) != exp_meta[1]:
+                    return None
+                forward_kwargs[kw_name] = t
+                if ref not in forward_kwargs:
+                    forward_kwargs[ref] = t
+            else:
+                forward_kwargs[kw_name] = ref
+        with torch.no_grad():
+            out_tensor = model(**forward_kwargs)
+        mat_df = PPDataFrame(
+            ctx=self.context.ctx,
+            cols=list(entry["cols"]),
+            types=list(entry["types"]),
+            shape=tuple(out_tensor.shape),
+            db_name="_cached_plan_out",
+            id=self.context.ctx.get_next_id("cplan_"),
+        )
+        mat_df._data_tensor = out_tensor
+        mat_df.metadata = dict(entry["metadata_copy"])
+        mat_df._col_meta = dict(entry["col_meta_copy"])
+        mat_df._col_widths = dict(entry["col_widths_copy"])
+        mat_df._mask_tensor = None
+        res_name = "_cached_plan_out"
+        self._last_optimized_query = entry["last_optimized_query"]
+        return URSINASQLResult(
+            {res_name: mat_df},
+            {},
+            result_var_name=res_name,
+            generated_sql_code=entry["generated_sql_code"],
+            last_optimized_query=entry["last_optimized_query"],
+        )
+
+    def _maybe_cache_inference_plan(self, cache_key, result, code: str, full_context: dict) -> None:
+        try:
+            if len(self._inference_plan_cache) >= 128:
+                return
+            import torch
+            from ursina_torch.dataframe.core import DataFrame as PPDataFrame
+            df_obj = result.fetchdf()
+            if not isinstance(df_obj, PPDataFrame):
+                return
+            if getattr(df_obj, "prev_ops", None) is None:
+                return
+            if getattr(df_obj.prev_ops, "op_type", None) == "external_tensor":
+                return
+            if getattr(df_obj, "_mask_tensor", None) is not None:
+                return
+            # Also reject any query whose generated plan eagerly materialized distinct/union/intersect
+            if any(tok in code for tok in (".distinct(", ".union(", ".intersect(")):
+                return
+            meta = getattr(df_obj, "metadata", {}) or {}
+            if meta.get("discrete_literals"):
+                return
+            # Compile once & materialize via live model (no duplicate forward pass)
+            model = df_obj.get_model()
+            model.eval()
+            raw_init = getattr(df_obj, "_temp_init_data", {}) or {}
+            if hasattr(df_obj.ctx, "inputs") and df_obj.ctx.inputs:
+                fwd_keys = sorted(df_obj.ctx.inputs.keys())
+            else:
+                fwd_keys = [k for k, v in raw_init.items() if isinstance(v, torch.Tensor)]
+            # Skip if model holds any trainable parameters
+            if any(p.requires_grad for p in model.parameters()):
+                return
+            # Build lookup from registered df.id / db_name -> live table name
+            id_to_table = {}
+            for tname, tdf in self.context.data_frames.items():
+                if getattr(tdf, "id", None) is not None:
+                    id_to_table[tdf.id] = tname
+                if getattr(tdf, "db_name", None) is not None:
+                    id_to_table[tdf.db_name] = tname
+                id_to_table[tname] = tname
+            binding_specs = []
+            fwd_kwargs = {}
+            table_fingerprints = {}
+            for kw in fwd_keys:
+                if kw in id_to_table:
+                    tname = id_to_table[kw]
+                    df_live = self.context.data_frames[tname]
+                    t_live = getattr(df_live, "_data_tensor", None)
+                    if t_live is None:
+                        return
+                    binding_specs.append((kw, "table", tname))
+                    table_fingerprints[tname] = (id(df_live), tuple(t_live.shape))
+                    fwd_kwargs[kw] = t_live
+                    if tname not in fwd_kwargs:
+                        fwd_kwargs[tname] = t_live
+                else:
+                    return  # Never cache plans with frozen non-table constant tensors
+            with torch.no_grad():
+                out_tensor = model(**fwd_kwargs)
+            df_obj._data_tensor = out_tensor
+            df_obj.shape = tuple(out_tensor.shape)
+            if hasattr(df_obj, "_temp_init_data"):
+                del df_obj._temp_init_data
+            # Cache compiled nn.Module plan with live table bindings (never output rows)
+            self._inference_plan_cache[cache_key] = {
+                "compiled_model": model,
+                "input_binding_specs": binding_specs,
+                "table_fingerprints": table_fingerprints,
+                "cols": list(getattr(df_obj, "cols", []) or []),
+                "types": list(getattr(df_obj, "types", []) or []),
+                "metadata_copy": dict(meta),
+                "col_meta_copy": dict(getattr(df_obj, "_col_meta", {}) or {}),
+                "col_widths_copy": dict(getattr(df_obj, "_col_widths", {}) or {}),
+                "last_optimized_query": self._last_optimized_query,
+                "generated_sql_code": code,
+            }
+        except Exception as cache_err:
+            logger.debug("Inference plan cache skipped: %s", cache_err)
 
     def execute(self, query:str, skip_lark: bool = False):
         try:
@@ -757,6 +934,18 @@ class URSINASQLConnection:
             
             full_context['_sql_ctx'] = self.context
 
+            # Fast compiled inference plan cache (caches nn.Module plan, NEVER output rows!)
+            schema_sig = _compute_schema_signature(full_context)
+            raw_plan_key = (query.strip(), schema_sig)
+            cache_eligible = self._is_inference_cache_eligible(query, full_context)
+            if cache_eligible and raw_plan_key in self._inference_plan_cache:
+                cached_res = self._run_cached_inference_plan(self._inference_plan_cache[raw_plan_key])
+                if cached_res is not None:
+                    return cached_res
+
+            # Bound transient IR growth on long-lived discrete inference connections
+            self._prune_transient_ir(full_context)
+
             effective_query = query
             try:
                 from .optimizer import optimize_query_sql
@@ -769,7 +958,6 @@ class URSINASQLConnection:
                 effective_query = query
 
             # Plan Cache Lookup (Option B)
-            schema_sig = _compute_schema_signature(full_context)
             plan_cache_key = (effective_query.strip(), schema_sig)
 
             if plan_cache_key in _QUERY_PLAN_CACHE:
@@ -784,7 +972,10 @@ class URSINASQLConnection:
                 if 'execute_script' in exec_globals:
                     result_locals = exec_globals['execute_script'](full_context)
                     result_var_name = result_locals.get('__result_var_name__')
-                    return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=cached_code, last_optimized_query=self._last_optimized_query)
+                    res_obj = URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=cached_code, last_optimized_query=self._last_optimized_query)
+                    if cache_eligible:
+                        self._maybe_cache_inference_plan(raw_plan_key, res_obj, cached_code, full_context)
+                    return res_obj
                 else:
                     return None
 
@@ -855,7 +1046,10 @@ class URSINASQLConnection:
                     print("----------------------------")
                     raise inner_e
                 result_var_name = result_locals.get('__result_var_name__')
-                return URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=code, last_optimized_query=self._last_optimized_query)
+                res_obj = URSINASQLResult(result_locals, full_context, result_var_name=result_var_name, generated_sql_code=code, last_optimized_query=self._last_optimized_query)
+                if cache_eligible:
+                    self._maybe_cache_inference_plan(raw_plan_key, res_obj, code, full_context)
+                return res_obj
             else:
                 return None
 

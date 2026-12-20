@@ -12,14 +12,11 @@ class ASTLineageTracker:
 
     def walk(self, node):
         if isinstance(node, exp.Union):
-            print("DEBUG LINEAGE: FOUND UNION!", type(node.left), type(node.right))
             # Check if this is a single-attribute projection union
             if isinstance(node.left, exp.Select) and isinstance(node.right, exp.Select):
                 left_exprs = node.left.expressions
                 right_exprs = node.right.expressions
-                print("DEBUG LINEAGE: EXPRS", left_exprs, right_exprs)
-                
-                # Plan 11 constraint: EXACTLY ONE core text attribute
+                # Lineage constraint: EXACTLY ONE core text attribute
                 # (For now, we assume if it's 1 attribute, it's the master cue)
                 if len(left_exprs) == 1 and len(right_exprs) == 1:
                     left_col = left_exprs[0]

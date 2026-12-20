@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions & Ideas)
+    url: https://github.com/filo-limantara/ursinasql/discussions
+    about: Ask usage questions, share SQL/ML experiments, or discuss research ideas.
+  - name: Dual-Mode Documentation
+    url: https://ursinasql-docs.pages.dev/
+    about: Browse user-facing SQL references, runnable examples, and the full LLM grammar manual (llms.txt).

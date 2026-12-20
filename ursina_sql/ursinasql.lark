@@ -16,7 +16,7 @@ stmt: var_decl_stmt | let_with_clause | domain_with_clause | schema_with_clause 
 
 configured_expr: expr_config_clause core_expr
 
-// @doc: public | layer=layer1_core | group="Differentiable ML & Plan 42" | title="CONFIG Block"
+// @doc: public | layer=layer1_core | group="Differentiable ML & Training" | title="CONFIG Block"
 expr_config_clause: kword_config LBRACE expr_configs RBRACE
 
 expr_configs: expr_config_assignment (COMMA expr_config_assignment)*
@@ -95,10 +95,10 @@ typed_param: var_name [hol_type_expr]
 predicate_body: generic_expr | select_expr_seq
 function_with_clause: kword_function var_name LPAREN [function_param_list] RPAREN kword_as LPAREN generic_expr RPAREN
 function_param_list: var_name (COMMA var_name)*
-// @doc: public | layer=layer1_core | group="Differentiable ML & Plan 42" | title="WITH FUZZY SETS"
+// @doc: public | layer=layer1_core | group="Differentiable ML & Training" | title="WITH FUZZY SETS"
 fuzzy_sets_with_clause: kword_fuzzy kword_sets LPAREN fuzzy_set_decl (COMMA fuzzy_set_decl)* RPAREN
 fuzzy_set_decl: (var_name | str_literal) kword_as generic_expr
-// @doc: public | layer=layer1_core | group="Differentiable ML & Plan 42" | title="WITH PARAMETERS (Optimized Tensor)"
+// @doc: public | layer=layer1_core | group="Differentiable ML & Training" | title="WITH PARAMETERS (Optimized Tensor)"
 parameter_with_clause: kword_parameters var_name kword_as LPAREN parameter_decl (COMMA parameter_decl)* RPAREN
 parameter_decl: [kword_optimized] [kword_in] [kword_place] parameter_type_decl var_name [OP_EQ var_name]
 parameter_type_decl: tensor_decl | module_decl | linear_decl | monotonic_tensor_decl
@@ -112,15 +112,15 @@ with_clause: table_name with_expr [max_depth_clause]
 
 with_expr: kword_as LPAREN with_body_expr RPAREN
 with_body_expr: select_expr_seq | repeat_select_expr | scan_select_expr
-// @doc: public | layer=layer1_core | group="Differentiable ML & Plan 42" | title="REPEAT Iterative Query"
+// @doc: public | layer=layer1_core | group="Differentiable ML & Training" | title="REPEAT Iterative Query"
 repeat_select_expr: select_expr kword_repeat int_literal [kword_as var_name] select_expr
-// @doc: public | layer=layer1_core | group="Differentiable ML & Plan 42" | title="SCAN Iterative Query"
+// @doc: public | layer=layer1_core | group="Differentiable ML & Training" | title="SCAN Iterative Query"
 scan_select_expr: select_expr kword_scan int_literal [kword_as var_name] select_expr
 max_depth_clause: kword_max_depth int_literal
 
 select_expr_seq: select_expr (union_type select_expr)*
 union_type: union_unique | union_non_unique
-union_unique: kword_union
+union_unique: kword_union | kword_intersect
 union_non_unique: kword_union kword_all
 
 // Layered Generic Expression Hierarchy (Max branching <= 12, Acyclic DAG)
@@ -220,7 +220,7 @@ else_expr: kword_else (logic_expr | num_expr | str_expr | expr_brac)
 math_expr: term (LV2_OPERATOR term)*
 term: factor (lv1_op factor)*
 factor: atom (LV0_OPERATOR atom)*
-atom.10: num_arg | num_expr_brac
+atom.10: num_arg | num_expr_brac | LV2_OPERATOR num_expr_brac
 num_arg.5: int_expr | float_expr | bool_column_expr | agg_expr | udaf_expr | udwf_expr | window_expr | matmul_expr
 lv1_op: STAR | SLASH | LV1_OPERATOR
 
@@ -373,7 +373,7 @@ llm_ctx_soft_treshold_expr: kword_with kword_treshold num_expr
 llm_str_cmp_clause1: llm_str_cmp_expr_simple
 llm_str_cmp_clause2: llm_str_cmp_expr_simple
 
-str_like_expr: function_arg1 kword_like function_arg2
+str_like_expr: function_arg1 (kword_like | KW_NOT_LIKE) function_arg2
 datetime_around_expr: function_arg1 kword_around crontab_str_expr_quoted
 
 function_arg1: num_expr | str_literal | format_str_expr | raw_str_expr | byte_str_expr
@@ -432,11 +432,11 @@ sensitivity_type: kword_sensitive | kword_insensitive
 
 // @doc: public | layer=layer1_core | group="Expressions & Types" | title="IN Predicate"
 in_expr: in_num_expr | in_str_expr | in_subquery_expr
-in_num_expr.2: num_expr kword_in LPAREN in_num_expr_argvs RPAREN
+in_num_expr.2: num_expr (kword_in | KW_NOT_IN) LPAREN in_num_expr_argvs RPAREN
 in_num_expr_argvs: num_expr (COMMA num_expr)*
-in_str_expr.1: (num_expr | str_expr1) kword_in LPAREN in_str_expr_argvs RPAREN
+in_str_expr.1: (num_expr | str_expr1) (kword_in | KW_NOT_IN) LPAREN in_str_expr_argvs RPAREN
 in_str_expr_argvs: str_expr2 (COMMA str_expr2)*
-in_subquery_expr.1: (num_expr | str_expr1) kword_in select_expr_brac
+in_subquery_expr.1: (num_expr | str_expr1) (kword_in | KW_NOT_IN) select_expr_brac
 
 bool_logic_expr_brac: LPAREN (bool_logic_expr | bool_logic_expr_brac) RPAREN
 
@@ -571,7 +571,7 @@ group_by_clause: group_by_expr
 order_by_clause: order_by_expr
 // @doc: public | layer=layer1_core | group="Core Queries" | title="WHERE / SOFT WHERE Clause"
 where_expr: (kword_where | KW_SOFT_WHERE) (logic_expr | bool_column_expr | ternary_v2)
-select_clause: kword_select [top_bottom_clause] columns from_clause
+select_clause: kword_select [kword_distinct] [top_bottom_clause] columns from_clause
 from_clause: kword_from table_sources
 batch_clause: batch_expr
 batch_expr: kword_batch kword_size int_literal
@@ -610,11 +610,11 @@ inner_join_clause: kword_inner_join table_source kword_on join_condition
 full_join_clause: kword_full_join table_source kword_on join_condition
 cross_join_clause: kword_cross_join table_source
 simple_join_clause: kword_join table_source kword_on join_condition
-// @doc: public | layer=layer1_core | group="Differentiable ML & Plan 42" | title="DOT JOIN (Similarity Join)"
+// @doc: public | layer=layer1_core | group="Differentiable ML & Training" | title="DOT JOIN (Similarity Join)"
 dot_join_clause: kword_dot kword_join table_source kword_on LPAREN list_elements RPAREN kword_match LPAREN list_elements RPAREN kword_using LPAREN generic_expr RPAREN kword_as var_name
 soft_join_prefix: KW_SOFT_JOIN | KW_SOFTMAX_JOIN | KW_QUADRATIC_ATTENTION_JOIN | KW_ELASTIC_OP LPAREN generic_expr RPAREN kword_join
 soft_join_on_clause: kword_on join_condition [kword_as var_name]
-// @doc: public | layer=layer1_core | group="Differentiable ML & Plan 42" | title="SOFT JOIN / Attention Join"
+// @doc: public | layer=layer1_core | group="Differentiable ML & Training" | title="SOFT JOIN / Attention Join"
 soft_join_clause: soft_join_prefix table_source [soft_join_on_clause]
 exclusive_join_clause: (KW_EXCLUSIVE_JOIN | KW_ANTI_OUTER_JOIN) table_source [kword_on join_condition]
 
@@ -672,9 +672,9 @@ window_expr_with_partition: window_function kword_over LPAREN window_partition_b
 window_arg: generic_expr | value | select_all
 window_function: agg_expr
 window_partition_by_clause: window_partition_by_expr
-window_partition_by_expr: kword_partition kword_by column_identifier
+window_partition_by_expr: kword_partition kword_by column_identifier (COMMA column_identifier)*
 window_order_by_clause: window_order_by_expr
-window_order_by_expr: kword_order kword_by window_arg [order_direction]
+window_order_by_expr: kword_order kword_by window_arg [order_direction] (COMMA window_arg [order_direction])*
 window_range_clause: window_range_expr
 window_range_expr: window_range_curr_preceding
     | window_range_curr_following
@@ -778,6 +778,8 @@ kword_like: KW_LIKE
 kword_str_concat_opr: LV2_OPERATOR | OP_CONCAT
 kword_xor: KW_XOR | CARET
 kword_union: KW_UNION
+kword_intersect: KW_INTERSECT
+kword_distinct: KW_DISTINCT
 kword_all: KW_ALL
 kword_between: KW_BETWEEN
 kword_and: KW_AND
@@ -913,6 +915,8 @@ KW_FOR_ALL_HO.4: /FOR\s+ALL(?=\s+[a-zA-Z_][a-zA-Z0-9_]*\s+IN\s*\()/i
 KW_THERE_EXISTS_HO.4: /THERE\s+EXISTS(?=\s+[a-zA-Z_][a-zA-Z0-9_]*\s+IN\s*\()/i
 KW_EXISTS.2: /EXISTS(?=\s*\()/i
 KW_ANY.2: /ANY(?=\s*\()/i
+KW_NOT_LIKE.3: /NOT\s+LIKE/i
+KW_NOT_IN.3: /NOT\s+IN/i
 KW_NOT_TRUE.3: /NOT\s+TRUE(?=\s*\()/i
 KW_NOT_FALSE.3: /NOT\s+FALSE(?=\s*\()/i
 KW_IFF.3: "IFF"i
@@ -933,6 +937,8 @@ KW_INSENSITIVE: "INSENSITIVE"i
 KW_LIKE: "LIKE"i
 KW_XOR: "XOR"i
 KW_UNION: "UNION"i
+KW_INTERSECT: "INTERSECT"i
+KW_DISTINCT: "DISTINCT"i
 KW_ALL: "ALL"i
 KW_BETWEEN: "BETWEEN"i
 KW_AND: "AND"i
@@ -1074,7 +1080,7 @@ TRIPLE_DOUBLE_QUOTE.3: "\"\"\""
 SINGLE_QUOTE: "'"
 DOUBLE_QUOTE: "\""
 
-FLOAT_VALUE.2: /[0-9]*[.][0-9]+/
+FLOAT_VALUE.2: /[0-9]*[.][0-9]+([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+/
 INT_VALUE: /[0-9]+/
 
 MULTILINE_COMMENT: /\/\*[\s\S]*?\*\//

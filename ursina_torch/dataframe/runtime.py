@@ -1,6 +1,6 @@
+# HMAC-SHA256: 8eb22ec6851e36edaac79eddc8990819cdddd4190de3c7785d4b27824e9480f7
 from __future__ import annotations
 import os
-# HMAC-SHA256: 7797c373b4a3bebe16ed283c19aafa26aaffb52d43cc811375dd5a92104423eb
 from solidthon.runtime import TransactionManager
 from solidthon.system import system
 open = system.vfs.open_proxy
@@ -15,6 +15,7 @@ try:
     import torch
     import pandas as pd
     import numpy as np
+    import xxhash
 
     def apply_case_when(*args, cases=None, default=None):
         """
@@ -37,63 +38,218 @@ try:
             res = torch.where(mask.bool(), val, res)
         return res
 
-    def apply_window_function(*args, func='rank', ascending=True, n_part=0, n_order=0):
+    def apply_window_function(*args, func='rank', ascending=True, n_part=0, n_order=0, offset=1, fill_value=float('nan')):
         """
-        Runtime helper for window functions.
+        Vectorized PyTorch runtime helper for SQL window functions & partitioned scans.
+        Zero Python row loops (CPU + CUDA safe).
         args: [p1, ..., pn, o1, ..., om, target?]
         """
         partitions = args[:n_part]
         orders = args[n_part:n_part + n_order]
         target = args[-1] if len(args) > n_part + n_order else None
-        tensors_to_sort = list(partitions) + list(orders)
-        if not tensors_to_sort:
-            return torch.zeros(1, 1)
-        N = tensors_to_sort[0].shape[0]
-        indices = torch.arange(N, device=tensors_to_sort[0].device)
-        for t in reversed(tensors_to_sort):
-            t_sorted = t[indices]
-            sub_idx = torch.argsort(t_sorted, dim=0, descending=not ascending, stable=True)
-            if sub_idx.ndim > 1:
-                sub_idx = sub_idx.squeeze()
-            indices = indices[sub_idx]
-        if n_part == 0:
-            group_ids = torch.zeros(N, dtype=torch.long, device=indices.device)
+        ref_t = target if target is not None else (partitions[0] if partitions else (orders[0] if orders else None))
+        if ref_t is None:
+            return torch.zeros(0, 1)
+        device = ref_t.device
+        N = int(ref_t.shape[0]) if ref_t.ndim >= 1 else 1
+        if N == 0:
+            out_d = int(target.shape[1]) if (target is not None and target.ndim > 1) else 1
+            return torch.empty((0, out_d), dtype=torch.float32, device=device)
+
+        if isinstance(ascending, (list, tuple)):
+            order_asc = [bool(a) for a in ascending]
+            if len(order_asc) < n_order:
+                order_asc.extend([True] * (n_order - len(order_asc)))
         else:
-            p_cols = [p[indices] for p in partitions]
-            is_change = torch.zeros(N, dtype=torch.bool, device=indices.device)
-            for p in p_cols:
-                diff = (p[1:] != p[:-1]).reshape(-1)
-                is_change[1:] |= diff
-            group_ids = torch.cumsum(is_change.long(), dim=0)
-        if func == 'sum':
-            num_groups = group_ids.max().item() + 1
-            t_sorted = target[indices]
-            group_sums = torch.zeros(num_groups, 1, dtype=target.dtype, device=target.device)
-            group_sums.index_add_(0, group_ids, t_sorted)
-            res_sorted = group_sums[group_ids]
-            inv_indices = torch.argsort(indices)
+            order_asc = [bool(ascending)] * n_order
+
+        # Build sort keys: partition keys ALWAYS sort ascending; order keys use per-key asc flags
+        sort_specs = [(p.reshape(-1), True) for p in partitions] + [(o.reshape(-1), order_asc[i]) for i, o in enumerate(orders)]
+        if sort_specs:
+            indices = torch.arange(N, device=device, dtype=torch.long)
+            for key_1d, is_asc in reversed(sort_specs):
+                sub_idx = torch.argsort(key_1d[indices], dim=0, descending=not is_asc, stable=True)
+                indices = indices[sub_idx]
+        else:
+            indices = torch.arange(N, device=device, dtype=torch.long)
+
+        inv_indices = torch.argsort(indices)
+        pos = torch.arange(N, device=device, dtype=torch.long)
+
+        if n_part == 0:
+            group_ids = torch.zeros(N, dtype=torch.long, device=device)
+            is_change = torch.zeros(N, dtype=torch.bool, device=device)
+            is_change[0] = True
+            num_groups = 1
+        else:
+            is_change = torch.zeros(N, dtype=torch.bool, device=device)
+            is_change[0] = True
+            for p in partitions:
+                ps = p.reshape(-1)[indices]
+                is_change[1:] |= (ps[1:] != ps[:-1])
+            group_ids = torch.cumsum(is_change.long(), dim=0) - 1
+            num_groups = int(group_ids[-1].item()) + 1
+
+        part_starts = torch.cummax(torch.where(is_change, pos, torch.full_like(pos, -1)), dim=0)[0]
+        pos_in_part = pos - part_starts
+
+        # Helper for 2D float target
+        def _target_2d():
+            t = target.float() if not target.is_floating_point() else target
+            t = t.view(N, -1) if t.ndim >= 1 else t.view(1, 1)
+            return t[indices]
+
+        if func == 'row_number':
+            res_sorted = (pos_in_part + 1).to(torch.float32).unsqueeze(1)
             return res_sorted[inv_indices]
-        elif func == 'mean':
-            num_groups = group_ids.max().item() + 1
-            t_sorted = target[indices]
-            group_sums = torch.zeros(num_groups, 1, dtype=target.dtype, device=target.device)
-            group_sums.index_add_(0, group_ids, t_sorted)
-            ones = torch.ones_like(t_sorted)
-            group_counts = torch.zeros(num_groups, 1, dtype=target.dtype, device=target.device)
-            group_counts.index_add_(0, group_ids, ones)
-            group_means = group_sums / group_counts.clamp(min=1.0)
-            res_sorted = group_means[group_ids]
-            inv_indices = torch.argsort(indices)
-            return res_sorted[inv_indices]
-        elif func == 'rank':
-            seq = torch.arange(N, device=indices.device).float().unsqueeze(1)
-            counts = torch.bincount(group_ids)
-            offsets = torch.cat([torch.tensor([0], device=indices.device), torch.cumsum(counts, 0)[:-1]])
-            expanded_offsets = offsets.repeat_interleave(counts)
-            ranks = seq - expanded_offsets.unsqueeze(1) + 1.0
-            inv_indices = torch.argsort(indices)
+
+        if func in ('rank', 'dense_rank'):
+            order_changed = torch.zeros(N, dtype=torch.bool, device=device)
+            order_changed[0] = True
+            for o in orders:
+                os_t = o.reshape(-1)[indices]
+                order_changed[1:] |= (os_t[1:] != os_t[:-1])
+            is_new = is_change | order_changed
+            if func == 'rank':
+                anchor = torch.cummax(torch.where(is_new, pos, torch.full_like(pos, -1)), dim=0)[0]
+                ranks = (anchor - part_starts + 1).to(torch.float32).unsqueeze(1)
+            else:
+                global_dr = torch.cumsum(is_new.long(), dim=0)
+                part_dr_base = torch.cummax(torch.where(is_change, global_dr, torch.zeros_like(global_dr)), dim=0)[0]
+                ranks = (global_dr - part_dr_base + 1).to(torch.float32).unsqueeze(1)
             return ranks[inv_indices]
-        return torch.zeros(N, 1)
+
+        if func in ('lag', 'shift', 'lead'):
+            t_sorted = _target_2d()
+            k = int(offset)
+            if func == 'lead':
+                k = -k
+            if k == 0:
+                return t_sorted[inv_indices]
+            res_sorted = torch.roll(t_sorted, shifts=k, dims=0).clone()
+            if k > 0:
+                oob = pos_in_part < k
+            else:
+                counts_g = torch.bincount(group_ids, minlength=num_groups)
+                part_len = counts_g[group_ids]
+                oob = pos_in_part >= (part_len + k)
+            if oob.any():
+                res_sorted[oob] = float(fill_value)
+            return res_sorted[inv_indices]
+
+        if func == 'cumsum' or (func == 'sum' and n_order > 0):
+            t_sorted = _target_2d()
+            cs = torch.cumsum(t_sorted, dim=0)
+            if num_groups == 1:
+                return cs[inv_indices]
+            prev_end_idx = (part_starts - 1).clamp(min=0)
+            prev_cs = torch.where((part_starts > 0).unsqueeze(1), cs[prev_end_idx], torch.zeros_like(cs))
+            res_sorted = cs - prev_cs
+            return res_sorted[inv_indices]
+
+        if func == 'sum':
+            t_sorted = _target_2d()
+            group_sums = torch.zeros(num_groups, t_sorted.shape[1], dtype=t_sorted.dtype, device=device)
+            group_sums.index_add_(0, group_ids, t_sorted)
+            return group_sums[group_ids][inv_indices]
+
+        if func == 'mean':
+            t_sorted = _target_2d()
+            if n_order > 0:
+                cs = torch.cumsum(t_sorted, dim=0)
+                if num_groups > 1:
+                    prev_end_idx = (part_starts - 1).clamp(min=0)
+                    prev_cs = torch.where((part_starts > 0).unsqueeze(1), cs[prev_end_idx], torch.zeros_like(cs))
+                    cs = cs - prev_cs
+                denom = (pos_in_part + 1).to(t_sorted.dtype).unsqueeze(1).clamp(min=1.0)
+                return (cs / denom)[inv_indices]
+            group_sums = torch.zeros(num_groups, t_sorted.shape[1], dtype=t_sorted.dtype, device=device)
+            group_sums.index_add_(0, group_ids, t_sorted)
+            counts_g = torch.bincount(group_ids, minlength=num_groups).to(t_sorted.dtype).unsqueeze(1).clamp(min=1.0)
+            return (group_sums / counts_g)[group_ids][inv_indices]
+
+        if func in ('cummin', 'cummax') or (func in ('min', 'max') and n_order > 0):
+            is_min = func in ('cummin', 'min')
+            out = _target_2d().clone()
+            step = 1
+            while step < N:
+                same_group = torch.zeros(N, dtype=torch.bool, device=device)
+                same_group[step:] = (group_ids[step:] == group_ids[:-step])
+                if not bool(same_group.any().item()):
+                    break
+                prev_vals = torch.roll(out, shifts=step, dims=0)
+                cand = torch.minimum(out, prev_vals) if is_min else torch.maximum(out, prev_vals)
+                out = torch.where(same_group.unsqueeze(1), cand, out)
+                step <<= 1
+            return out[inv_indices]
+
+        if func == 'min':
+            t_sorted = _target_2d()
+            mins = torch.full((num_groups, t_sorted.shape[1]), float('inf'), dtype=t_sorted.dtype, device=device)
+            mins.scatter_reduce_(0, group_ids.unsqueeze(1).expand(-1, t_sorted.shape[1]), t_sorted, reduce='amin', include_self=True)
+            return mins[group_ids][inv_indices]
+
+        if func == 'max':
+            t_sorted = _target_2d()
+            maxs = torch.full((num_groups, t_sorted.shape[1]), float('-inf'), dtype=t_sorted.dtype, device=device)
+            maxs.scatter_reduce_(0, group_ids.unsqueeze(1).expand(-1, t_sorted.shape[1]), t_sorted, reduce='amax', include_self=True)
+            return maxs[group_ids][inv_indices]
+
+        if func == 'count':
+            counts_g = torch.bincount(group_ids, minlength=num_groups).to(torch.float32).unsqueeze(1)
+            return counts_g[group_ids][inv_indices]
+
+        if func in ('var', 'std'):
+            t_sorted = _target_2d()
+            sums = torch.zeros(num_groups, t_sorted.shape[1], dtype=t_sorted.dtype, device=device)
+            sums.index_add_(0, group_ids, t_sorted)
+            sums_sq = torch.zeros(num_groups, t_sorted.shape[1], dtype=t_sorted.dtype, device=device)
+            sums_sq.index_add_(0, group_ids, t_sorted * t_sorted)
+            counts_g = torch.bincount(group_ids, minlength=num_groups).to(t_sorted.dtype).unsqueeze(1).clamp(min=1.0)
+            means = sums / counts_g
+            var = (sums_sq / counts_g - means * means).clamp(min=0.0)
+            out_g = torch.sqrt(var) if func == 'std' else var
+            return out_g[group_ids][inv_indices]
+
+        if func == 'nunique':
+            t_sorted = _target_2d()
+            D = t_sorted.shape[1]
+            out_cols = []
+            for d in range(D):
+                col_s = t_sorted[:, d]
+                valid = ~torch.isnan(col_s) if col_s.is_floating_point() else torch.ones(N, dtype=torch.bool, device=device)
+                if not valid.any():
+                    out_cols.append(torch.zeros(N, 1, dtype=torch.float32, device=device))
+                    continue
+                pairs = torch.stack([group_ids[valid].float(), col_s[valid].float()], dim=1)
+                uniq_pairs = torch.unique(pairs, dim=0)
+                counts_g = torch.bincount(uniq_pairs[:, 0].long(), minlength=num_groups).to(torch.float32).unsqueeze(1)
+                out_cols.append(counts_g[group_ids][inv_indices])
+            return torch.cat(out_cols, dim=1) if len(out_cols) > 1 else out_cols[0]
+
+        return torch.zeros(N, 1, device=device)
+
+    def apply_cumop(tensor, func='cumsum', axis=0):
+        t = tensor if tensor.ndim >= 1 else tensor.view(1, 1)
+        if func == 'cumsum':
+            return torch.cumsum(t, dim=axis)
+        if func == 'cummin':
+            return torch.cummin(t, dim=axis).values
+        if func == 'cummax':
+            return torch.cummax(t, dim=axis).values
+        raise ValueError(f"Unsupported cumop: {func}")
+
+    def apply_unique(tensor):
+        t = tensor.reshape(-1)
+        return torch.unique(t, sorted=True).unsqueeze(1)
+
+    def apply_nunique(tensor, dropna=True):
+        t = tensor.reshape(-1)
+        if dropna and t.is_floating_point():
+            t = t[~torch.isnan(t)]
+        if t.numel() == 0:
+            return torch.zeros((1, 1), dtype=torch.float32, device=tensor.device)
+        return torch.tensor([[float(torch.unique(t).numel())]], dtype=torch.float32, device=tensor.device)
 
     def apply_dt_part(tensor, part='year'):
         arr = tensor.detach().cpu().numpy().flatten()
@@ -597,7 +753,7 @@ try:
         res_tensor = torch.cat(normalized_tensors, dim=dim)
         cols = [f'c{i}' for i in range(res_tensor.shape[1])]
         types = [torch.float32] * len(cols)
-        _new_id = ctx.get_next_id() if ctx else f'stack_{xxhash.xxh64(str(tensors)).hexdigest()}'
+        _new_id = ctx.get_next_id() if ctx else f'stack_{xxhash.xxh64(str(tensors).encode("utf-8")).hexdigest()}'
         res = DataFrame(ctx=ctx, cols=cols, types=types, id=_new_id)
         res._data_tensor = res_tensor
         if ctx:
@@ -641,7 +797,7 @@ try:
             res_tensor = torch.relu(val)
             cols = x.cols if hasattr(x, 'cols') else [f'c{i}' for i in range(res_tensor.shape[1])]
             types = [torch.float32] * len(cols)
-            _new_id = ctx.get_next_id() if ctx else f'relu_{xxhash.xxh64(str(val)).hexdigest()}'
+            _new_id = ctx.get_next_id() if ctx else f'relu_{xxhash.xxh64(str(val).encode("utf-8")).hexdigest()}'
             res = DataFrame(ctx=ctx, cols=cols, types=types, id=_new_id)
             res._data_tensor = res_tensor
             if ctx:

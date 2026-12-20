@@ -1,3 +1,4 @@
+from __future__ import annotations
 import sqlglot
 from sqlglot import exp
 import textwrap
@@ -56,6 +57,7 @@ class SQLGlotPPTranspiler:
             exp.From: lambda n, s: self.walk(n.this, s),
             exp.Union: self.walk_union,
             exp.Except: self.walk_except,
+            exp.Intersect: self.walk_intersect,
             exp.Subquery: self.walk_subquery,
             OptimizedModifier: self.walk_optimized_modifier,
             OptimizedTable: self.walk_optimized_table,
@@ -82,7 +84,6 @@ class SQLGlotPPTranspiler:
             GanfisMacro: self.walk_ganfismacro,
             WithPattern: self.walk_with_pattern,
             exp.Anonymous: self.walk_anonymous,
-            exp.Search: self.walk_search,
             exp.Window: self.walk_window,
             exp.Case: self.walk_case,
             exp.If: self.walk_if,
@@ -130,6 +131,8 @@ class SQLGlotPPTranspiler:
             exp.RawString: self.walk_rawstring,
             exp.ByteString: self.walk_bytestring,
         }
+        if hasattr(exp, "Search"):
+            self._walk_dispatch[exp.Search] = self.walk_search
 
         # Dynamic mapping for Math and Aggregate functions
         unary_math = {
@@ -256,7 +259,10 @@ class SQLGlotPPTranspiler:
 
     def walk_group_agg(self, node: exp.Expression, source_var: str, method_name: str, extra_args: str = "", prefix: str = "agg") -> str:
         """Emit grouped or ungrouped aggregation calls consistently."""
-        inner = self.walk(node.this, source_var)
+        if method_name == "count" and (node.this is None or isinstance(node.this, (exp.Star, exp.Literal))):
+            inner = f"{source_var}[[{source_var}.cols[0]]]"
+        else:
+            inner = self.walk(node.this, source_var)
         res = self.get_unique_id(prefix)
         if getattr(self, 'current_group_by', None):
             self.lines.append(f"{res} = {inner}.groupby({self.current_group_by}).{method_name}()")
@@ -301,7 +307,7 @@ class SQLGlotPPTranspiler:
         from .total_core_lowering import lower_total_core
         ast_root = lower_total_core(ast_root, query_str=sql)
 
-        # PLAN 28: SEMANTIC RESOLUTION & STATIC SHAPE INFERENCE
+        # SEMANTIC RESOLUTION & STATIC SHAPE INFERENCE
         from .shape_inference import ShapeInferenceVisitor, SemanticResolutionVisitor
         
         semantic_visitor = SemanticResolutionVisitor(self.param_dict, sql)
@@ -311,7 +317,7 @@ class SQLGlotPPTranspiler:
         shape_visitor.infer(ast_root)
         self.resolved_param_shapes = shape_visitor.resolved_param_shapes
 
-        # PLAN 11 AST LINEAGE TRACKING
+        # AST LINEAGE TRACKING
         from .lineage import ASTLineageTracker
         self.master_cues = ASTLineageTracker().detect_master_cues(ast_root)
         
@@ -339,6 +345,11 @@ class SQLGlotPPTranspiler:
                     self._config_params[k] = v
             
         logger.debug("SQLGlotPPTranspiler: ast_root type is %s: %r", type(ast_root), ast_root)
+        _mode_early = str(self._config_params.get('model_mode', '')).strip().strip("'\"").lower()
+        self._is_train_or_param_query = (
+            _mode_early in ('train', 'compile')
+            or any(isinstance(_n, (WithParameters, OptimizedTable, SoftJoin, SoftWhere)) for _n in ast_root.walk())
+        )
             
         result_var = self.walk(ast_root)
         
@@ -567,6 +578,55 @@ class SQLGlotPPTranspiler:
                 self.lines.append(f"{res} = {effective_func}({', '.join(args)})")
                 return res
                 
+        inner_node = node.this
+        partition_by = node.args.get("partition_by") or []
+        order_node = node.args.get("order")
+        is_supported_win = isinstance(
+            inner_node,
+            (exp.RowNumber, exp.Rank, exp.DenseRank, exp.Lag, exp.Lead,
+             exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Count, exp.Stddev, exp.Variance),
+        )
+        if is_supported_win:
+            part_vars = [self.walk(p, source_var) for p in partition_by]
+            order_vars = []
+            order_asc = []
+            if order_node is not None:
+                for oe in order_node.expressions:
+                    order_vars.append(self.walk(oe.this, source_var))
+                    order_asc.append(not (oe.args.get("desc") is True))
+            res = self.get_unique_id("win")
+            win_chain = f"{source_var}.partition_by([{', '.join(part_vars)}])" if part_vars else f"{source_var}.partition_by([])"
+            if order_vars:
+                win_chain = f"{win_chain}.order_by([{', '.join(order_vars)}], ascending={order_asc})"
+            if isinstance(inner_node, exp.RowNumber):
+                self.lines.append(f"{res} = {win_chain}.row_number()")
+            elif isinstance(inner_node, exp.Rank):
+                self.lines.append(f"{res} = {win_chain}.rank()")
+            elif isinstance(inner_node, exp.DenseRank):
+                self.lines.append(f"{res} = {win_chain}.dense_rank()")
+            elif isinstance(inner_node, (exp.Lag, exp.Lead)):
+                tgt = self.walk(inner_node.this, source_var)
+                off_n = inner_node.args.get("offset")
+                off_val = int(off_n.this) if (off_n is not None and hasattr(off_n, "this")) else 1
+                def_n = inner_node.args.get("default")
+                fv_str = self.walk(def_n, source_var) if def_n is not None else "float('nan')"
+                meth = "lag" if isinstance(inner_node, exp.Lag) else "lead"
+                self.lines.append(f"{res} = {win_chain}.{meth}({tgt}, offset={off_val}, fill_value={fv_str})")
+            elif isinstance(inner_node, exp.Count):
+                if inner_node.this is None or isinstance(inner_node.this, (exp.Star, exp.Literal)):
+                    self.lines.append(f"{res} = {win_chain}.count()")
+                else:
+                    tgt = self.walk(inner_node.this, source_var)
+                    self.lines.append(f"{res} = {win_chain}.count({tgt})")
+            else:
+                tgt = self.walk(inner_node.this, source_var)
+                meth_map = {
+                    exp.Sum: "sum", exp.Avg: "mean", exp.Min: "min",
+                    exp.Max: "max", exp.Stddev: "std", exp.Variance: "var",
+                }
+                self.lines.append(f"{res} = {win_chain}.{meth_map[type(inner_node)]}({tgt})")
+            return res
+
         inner = self.walk(node.this, source_var)
         order = node.args.get("order")
         if order and isinstance(node.this, exp.Sum):
@@ -827,12 +887,16 @@ class SQLGlotPPTranspiler:
              else:
                  condition = self.walk(where.this, source_var)
                  source_var = self.get_unique_id("df")
-                 self.lines.append(f"{source_var} = {prev_source}[{condition}]")
+                 _is_diff_where = bool(where.this.find(Around))
+                 if not getattr(self, '_is_train_or_param_query', False) and not _is_diff_where and prev_source != "None":
+                     self.lines.append(f"{source_var} = {prev_source}.filter_rows({condition})")
+                 else:
+                     self.lines.append(f"{source_var} = {prev_source}[{condition}]")
 
         group = node.args.get("group")
         prev_group_by = self.current_group_by
+        group_cols = []
         if group:
-             group_cols = []
              for expr in group.expressions:
                   group_cols.append(self.walk(expr, source_var))
              self.current_group_by = f"[{', '.join(group_cols)}]"
@@ -848,8 +912,6 @@ class SQLGlotPPTranspiler:
                 col_names.append(expr.name)
             else:
                 col_names.append(f"col_{len(col_names)}")
-            
-        self.current_group_by = prev_group_by
 
         is_passthrough_domain_op = (
             len(node.expressions) == 1
@@ -864,28 +926,56 @@ class SQLGlotPPTranspiler:
              self.lines.append(f"{res_var} = build_select_df({{{data_dict_str}}}, ctx)")
 
         having = node.args.get("having")
+        having_cond = None
         if having:
-             having_cond = self.walk(having.this, res_var)
+             has_agg_in_having = bool(list(having.this.find_all(exp.AggFunc)))
+             if has_agg_in_having and group:
+                 having_cond = self.walk(having.this, source_var)
+             else:
+                 having_cond = self.walk(having.this, res_var)
              new_res_var = self.get_unique_id("res")
-             self.lines.append(f"{new_res_var} = {res_var}[{having_cond}]")
+             if not getattr(self, '_is_train_or_param_query', False):
+                 self.lines.append(f"{new_res_var} = {res_var}.filter_rows({having_cond})")
+             else:
+                 self.lines.append(f"{new_res_var} = {res_var}[{having_cond}]")
              res_var = new_res_var
+
+        self.current_group_by = prev_group_by
+
+        if group and not getattr(self, '_is_train_or_param_query', False):
+             if having_cond is not None:
+                 filt_keys = []
+                 for gk in group_cols:
+                     fgk = self.get_unique_id("gk")
+                     self.lines.append(f"{fgk} = {gk}.filter_rows({having_cond})")
+                     filt_keys.append(fgk)
+                 keys_expr = f"[{', '.join(filt_keys)}]"
+             else:
+                 keys_expr = f"[{', '.join(group_cols)}]"
+             col_res_var = self.get_unique_id("res")
+             self.lines.append(f"{col_res_var} = {res_var}.collapse_by_keys({keys_expr})")
+             res_var = col_res_var
 
         order = node.args.get("order")
         if order:
-             # In ursina_torch, sorting might not be fully supported but we'll mock it if it's not
              order_cols = []
              desc_flags = []
              for expr in order.expressions:
-                 col = self.walk(expr.this, res_var)
+                 target_expr = expr.this
+                 if isinstance(target_expr, exp.Column) and target_expr.name in col_names:
+                     c_name = target_expr.name
+                     c_idx = col_names.index(c_name)
+                     order_cols.append(
+                         f"({repr(c_name)} if hasattr({res_var}, 'cols') and {repr(c_name)} in {res_var}.cols "
+                         f"else ({res_var}.cols[{c_idx}] if hasattr({res_var}, 'cols') and {c_idx} < len({res_var}.cols) else {repr(c_name)}))"
+                     )
+                 else:
+                     order_cols.append(self.walk(target_expr, res_var))
                  is_desc = expr.args.get("desc") is True
                  desc_flags.append(is_desc)
-                 order_cols.append(col)
              new_res_var = self.get_unique_id("res")
-             # Assuming sort isn't gradient-breaking if it just rearranges rows, but ursina_torch might not have sort() on DataFrame
-             # Let's check if sort_values exists, else just pass through
-             # We just pass ascending=False if the first order col is desc (DataFrame.sort_values supports single ascending bool usually)
-             ascending_flag = not desc_flags[0] if desc_flags else True
-             self.lines.append(f"{new_res_var} = {res_var}.sort_values([{', '.join(order_cols)}], ascending={ascending_flag}) if hasattr({res_var}, 'sort_values') else {res_var}")
+             asc_list = [not d for d in desc_flags]
+             self.lines.append(f"{new_res_var} = {res_var}.sort_values([{', '.join(order_cols)}], ascending={asc_list}) if hasattr({res_var}, 'sort_values') else {res_var}")
              res_var = new_res_var
 
         offset = node.args.get("offset")
@@ -1198,6 +1288,13 @@ class SQLGlotPPTranspiler:
         right_var = self.walk(node.right, source_var)
         res_var = self.get_unique_id("df_except")
         self.lines.append(f"{res_var} = {left_var}.except_({right_var}, on={left_var}.cols)")
+        return res_var
+
+    def walk_intersect(self, node: exp.Intersect, source_var=None):
+        left_var = self.walk(node.left, source_var)
+        right_var = self.walk(node.right, source_var)
+        res_var = self.get_unique_id("df_intersect")
+        self.lines.append(f"{res_var} = {left_var}.intersect({right_var})")
         return res_var
 
     def walk_join(self, node: exp.Join, source_var=None):
@@ -1637,6 +1734,9 @@ class SQLGlotPPTranspiler:
             target_arg = node.expressions[0] if node.expressions else None
             return self.walk_quantile_agg(target_arg, None, source_var)
 
+        if func_name.upper() == "SEARCH":
+            return self.walk_search(node, source_var)
+
         if func_name.upper() == "IF":
             res = self.get_unique_id('if')
             cond, a, b = args
@@ -1717,13 +1817,23 @@ class SQLGlotPPTranspiler:
         self.lines.append(f"{res} = {func_name}({', '.join(args)})")
         return res
 
-    def walk_search(self, node: exp.Search, source_var=None):
-        target_name = node.this.name if hasattr(node.this, 'name') else str(node.this)
+    def walk_search(self, node: "exp.Expression", source_var=None):
+        if isinstance(node, exp.Anonymous):
+            extra_exprs = list(getattr(node, 'expressions', []) or [])
+            if not extra_exprs:
+                raise ValueError("SEARCH() requires a target table argument")
+            target_node = extra_exprs[0]
+            extra_exprs = extra_exprs[1:]
+        else:
+            target_node = node.this
+            extra_exprs = list(getattr(node, 'expressions', []) or [])
+
+        target_name = target_node.name if hasattr(target_node, 'name') else str(target_node)
         target_table = f"get_table('{target_name}')"
         args = [target_table]
 
         for k, v in node.args.items():
-            if k == 'this' or v is None:
+            if k in ('this', 'expressions') or v is None:
                 continue
             if isinstance(v, exp.EQ):
                 key = v.this.name if hasattr(v.this, 'name') else str(v.this)
@@ -1732,7 +1842,7 @@ class SQLGlotPPTranspiler:
             elif isinstance(v, exp.Expression):
                 args.append(self.walk(v, source_var))
 
-        for e in getattr(node, 'expressions', []):
+        for e in extra_exprs:
             if isinstance(e, exp.EQ):
                 key = e.this.name if hasattr(e.this, 'name') else str(e.this)
                 val = self.walk(e.expression, source_var)

@@ -1,0 +1,48 @@
+name: Feature Request
+description: Propose new SQL syntax, differentiable operators, ML model families, or backend support (e.g. JAX, PyScript).
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **UrsinaSQL**? Describe the problem first so we can evaluate grammar, autograd, and backend trade-offs together.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What workflow or limitation does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed SQL Syntax / API / Backend Behavior
+      description: Sketch how a user would write or call it (including expected gradient flow if differentiable).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary Area
+      options:
+        - Layer 1 — Core SQL / Differentiable ML / Autograd
+        - Layer 2 — First-Order Logic (FOL) & Fuzzy Logic
+        - Layer 3 — Bounded Higher-Order Logic (HOL)
+        - Backends & Systems (PyTorch / Triton / JAX / PyScript)
+        - Documentation & Colab Notebooks
+        - UrsiRAG Integration
+        - Other
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any existing SQL constructs, PyTorch workarounds, or competing designs you evaluated.
+    validations:
+      required: false

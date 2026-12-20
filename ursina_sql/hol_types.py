@@ -1,5 +1,5 @@
 """
-Plan 43b Phase 0 — Bounded Higher-Order Logic (HOL) Type Algebra & Strong-Normalization Guards.
+Bounded Higher-Order Logic (HOL) Type Algebra & Strong-Normalization Guards.
 
 Provides:
   - `HolType` hierarchy: `BaseHolType`, `TypeVar` (`GenericTypeParam`), `ArrowType`
@@ -1478,7 +1478,7 @@ def validate_hol_guards(
     callable_specs: Optional[Dict[str, CallableSpec]] = None,
 ) -> Dict[str, Any]:
     """
-    Execute all Plan 43b Phase 0 HOL strong-normalization & type safety guards (HOL-01..HOL-06).
+    Execute all HOL strong-normalization & type safety guards (HOL-01..HOL-06).
 
     Raises `UrsinasCompilerError` on any violation. Returns `{"type_env": HolTypeEnv}`.
     """

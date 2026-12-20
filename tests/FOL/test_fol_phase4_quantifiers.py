@@ -218,13 +218,11 @@ def test_nested_quantifier_alternation_and_multilevel_correlation():
         sibling_ok = all(cid > 0 for cid in sc) and any(cid >= 100 for cid in sc)
         expected.append((sid, all_c_some_a, some_c_all_a, all_c_all_a, sibling_ok))
 
-    assert pdf["sid"].tolist() == [1.0, 2.0, 3.0, 0.0]
-    active_pdf = pdf[pdf["sid"] > 0.0]
-    assert active_pdf["sid"].tolist() == [x[0] for x in expected]
-    assert [bool(v) for v in active_pdf["all_c_some_a"].tolist()] == [x[1] for x in expected]
-    assert [bool(v) for v in active_pdf["some_c_all_a"].tolist()] == [x[2] for x in expected]
-    assert [bool(v) for v in active_pdf["all_c_all_a"].tolist()] == [x[3] for x in expected]
-    assert [bool(v) for v in active_pdf["sibling_ok"].tolist()] == [x[4] for x in expected]
+    assert pdf["sid"].tolist() == [1.0, 2.0, 3.0]
+    assert [bool(v) for v in pdf["all_c_some_a"].tolist()] == [x[1] for x in expected]
+    assert [bool(v) for v in pdf["some_c_all_a"].tolist()] == [x[2] for x in expected]
+    assert [bool(v) for v in pdf["all_c_all_a"].tolist()] == [x[3] for x in expected]
+    assert [bool(v) for v in pdf["sibling_ok"].tolist()] == [x[4] for x in expected]
 
 
 @pytest.mark.parametrize("qmode", ["pmean", "lse", "prob_sum"])

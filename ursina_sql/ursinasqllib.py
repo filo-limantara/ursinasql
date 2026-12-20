@@ -4502,7 +4502,7 @@ class str_expr2(PipeNode): pass
 class bool_logic_expr1(PipeNode): pass
 class bool_logic_expr2(PipeNode): pass
 
-# Plan 43 Phase 1 — FOL Grammar AST Node Classes
+# FOL Grammar AST Node Classes
 class fol_stmt_tail(PipeNode): pass
 class fol_ident(PipeNode): pass
 class var_int_type(PipeNode): pass
@@ -4542,7 +4542,7 @@ class configured_stmts(PipeNode): pass
 class exists_subquery_expr(PipeNode): pass
 class quantified_subquery_expr(PipeNode): pass
 
-# Plan 43b Phase 0 — HOL Grammar AST Node Classes
+# HOL Grammar AST Node Classes
 class define_type_clause(PipeNode): pass
 class define_function_clause(PipeNode): pass
 class define_function_body(PipeNode): pass

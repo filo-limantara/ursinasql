@@ -1,4 +1,4 @@
-# HMAC-SHA256: 0e7cbc8ede3df03f387eb4c9cc1619bf2e9ba6b25f93f227ff73541e7f4ab821
+# HMAC-SHA256: 7cd4c88fd703f89c44bc4b7e3df49657643da95842b6f26acfd092aa12bad158
 from __future__ import annotations
 from solidthon.runtime import TransactionManager
 from solidthon.system import system

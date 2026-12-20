@@ -1,6 +1,6 @@
+# HMAC-SHA256: 259b794a10ed5d281e91c7560144c7650850bf26b883aab5d09da2dba4bed6ad
 from __future__ import annotations
 import os
-# HMAC-SHA256: a261493f1621ffd223065668a31ab2e1e9451b0e120044736d7c1d34746d7ac1
 from solidthon.runtime import TransactionManager
 from solidthon.system import system
 open = system.vfs.open_proxy
@@ -191,7 +191,7 @@ try:
                 hashes = []
                 col_dict = {}
                 for val in series:
-                    h = xxhash.xxh3_64_intdigest(val)
+                    h = xxhash.xxh3_64_intdigest(val.encode('utf-8'))
                     if h >= 2 ** 63:
                         h -= 2 ** 64
                     col_dict[h] = val
@@ -234,7 +234,7 @@ try:
                 hashes = []
                 col_dict = {}
                 for val in series:
-                    h = xxhash.xxh3_64_intdigest(val)
+                    h = xxhash.xxh3_64_intdigest(val.encode('utf-8'))
                     if h >= 2 ** 63:
                         h -= 2 ** 64
                     col_dict[h] = val
@@ -536,11 +536,17 @@ try:
             return torch.cat([l_out, r_out], dim=1)
         if how == 'left':
             r_out_proposed = torch.index_select(right, 0, idx_a)
-            r_out = r_out_proposed * idx_b.unsqueeze(1).type_as(right)
+            if not (left.requires_grad or right.requires_grad) and right.is_floating_point():
+                r_out = torch.where(idx_b.unsqueeze(1).bool(), r_out_proposed, torch.full_like(r_out_proposed, float('nan')))
+            else:
+                r_out = r_out_proposed * idx_b.unsqueeze(1).type_as(right)
             return torch.cat([left, r_out], dim=1)
         if how == 'right':
             l_out_proposed = torch.index_select(left, 0, idx_a)
-            l_out = l_out_proposed * idx_b.unsqueeze(1).type_as(left)
+            if not (left.requires_grad or right.requires_grad) and left.is_floating_point():
+                l_out = torch.where(idx_b.unsqueeze(1).bool(), l_out_proposed, torch.full_like(l_out_proposed, float('nan')))
+            else:
+                l_out = l_out_proposed * idx_b.unsqueeze(1).type_as(left)
             return torch.cat([l_out, right], dim=1)
         if how == 'left_anti':
             return torch.index_select(left, 0, idx_a)
@@ -666,20 +672,29 @@ try:
         elif how == 'left':
             matched, right_indices = _match_sorted_keys(lk, rk)
             r_out_proposed = right[right_indices]
-            mask = matched.unsqueeze(1).type_as(right)
-            r_out = r_out_proposed * mask
+            if not (left.requires_grad or right.requires_grad) and right.is_floating_point():
+                r_out = torch.where(matched.unsqueeze(1).bool(), r_out_proposed, torch.full_like(r_out_proposed, float('nan')))
+            else:
+                mask = matched.unsqueeze(1).type_as(right)
+                r_out = r_out_proposed * mask
             return torch.cat([left, r_out], dim=1)
         elif how == 'right':
             matched, left_indices = _match_sorted_keys(rk, lk)
             l_out_proposed = left[left_indices]
-            mask = matched.unsqueeze(1).type_as(left)
-            l_out = l_out_proposed * mask
+            if not (left.requires_grad or right.requires_grad) and left.is_floating_point():
+                l_out = torch.where(matched.unsqueeze(1).bool(), l_out_proposed, torch.full_like(l_out_proposed, float('nan')))
+            else:
+                mask = matched.unsqueeze(1).type_as(left)
+                l_out = l_out_proposed * mask
             return torch.cat([l_out, right], dim=1)
         elif how == 'outer':
             matched, right_indices = _match_sorted_keys(lk, rk)
             r_out_proposed = right[right_indices]
-            mask_l = matched.unsqueeze(1).type_as(right)
-            r_out_l = r_out_proposed * mask_l
+            if not (left.requires_grad or right.requires_grad) and right.is_floating_point():
+                r_out_l = torch.where(matched.unsqueeze(1).bool(), r_out_proposed, torch.full_like(r_out_proposed, float('nan')))
+            else:
+                mask_l = matched.unsqueeze(1).type_as(right)
+                r_out_l = r_out_proposed * mask_l
             part_a = torch.cat([left, r_out_l], dim=1)
             matched_r, _ = _match_sorted_keys(rk, lk)
             mask_anti_r = ~matched_r

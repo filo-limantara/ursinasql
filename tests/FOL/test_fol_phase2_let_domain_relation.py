@@ -71,11 +71,9 @@ def test_let_scalar_expr_and_with_form():
     conn.close()
 
     expected = df_emp[df_emp["salary"] > 50000.0].copy()
-    mask_expected = (df_emp["salary"] > 50000.0).to_numpy()
-    np.testing.assert_allclose(out["id"].values > 0.0, mask_expected)
-    active = out[out["id"] > 0.0]
-    np.testing.assert_allclose(active["id"].values, expected["id"].values, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(active["adjusted"].values, (expected["salary"] + 5000.0).values, rtol=1e-5, atol=1e-5)
+    assert len(out) == len(expected)
+    np.testing.assert_allclose(out["id"].values, expected["id"].values, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out["adjusted"].values, (expected["salary"] + 5000.0).values, rtol=1e-5, atol=1e-5)
 
     sql_with = """
     WITH
@@ -95,10 +93,9 @@ def test_let_scalar_expr_and_with_form():
     out2 = cur2.to_pandas()
     conn2.close()
 
-    np.testing.assert_allclose(out2["id"].values > 0.0, mask_expected)
-    active2 = out2[out2["id"] > 0.0]
-    np.testing.assert_allclose(active2["id"].values, expected["id"].values, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(active2["bumped"].values, (expected["salary"] * 1.1).values, rtol=1e-4, atol=1e-2)
+    assert len(out2) == len(expected)
+    np.testing.assert_allclose(out2["id"].values, expected["id"].values, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out2["bumped"].values, (expected["salary"] * 1.1).values, rtol=1e-4, atol=1e-2)
 
 
 def test_let_scalar_subquery_avg_threshold():
@@ -126,11 +123,9 @@ def test_let_scalar_subquery_avg_threshold():
     conn.close()
 
     expected = df_emp[df_emp["salary"] > mean_sal]
-    mask_exp = (df_emp["salary"] > mean_sal).to_numpy()
-    np.testing.assert_allclose(out["id"].values > 0.0, mask_exp)
-    active = out[out["id"] > 0.0]
-    np.testing.assert_allclose(active["id"].values, expected["id"].values, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(active["mean_sal"].values, np.full(len(expected), mean_sal), rtol=1e-4, atol=1e-1)
+    assert len(out) == len(expected)
+    np.testing.assert_allclose(out["id"].values, expected["id"].values, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out["mean_sal"].values, np.full(len(expected), mean_sal), rtol=1e-4, atol=1e-1)
 
 
 def test_let_table_binding_and_differentiable_tensor():

@@ -1485,9 +1485,21 @@ try:
             elif ir.op_type == 'filter_rows':
                 # BDMC Invariant 1 & 2: Apply the exact relational mask (evaluated in M_raw)
                 # synchronously to both M_norm (`{target}`) and M_raw (`_raw_{target}`).
-                norm_stmt = f'{comment}_fmask_{target} = ({inputs[1]}.reshape(-1) > 0)\n{target} = {inputs[0]}[_fmask_{target}]'
+                norm_stmt = f'{comment}_fmask_{target} = ({inputs[1]}.reshape(-1) > 0)\n            _src_{target} = {inputs[0]} if {inputs[0]}.ndim > 1 else {inputs[0]}.view(-1, 1)\n            {target} = _src_{target}[_fmask_{target}]'
                 if needs_raw_out:
-                    return f'{norm_stmt}\n_raw_{target} = {raw_inputs[0]}[_fmask_{target}]'
+                    return f'{norm_stmt}\n            _rsrc_{target} = {raw_inputs[0]} if {raw_inputs[0]}.ndim > 1 else {raw_inputs[0]}.view(-1, 1)\n            _raw_{target} = _rsrc_{target}[_fmask_{target}]'
+                return norm_stmt
+            elif ir.op_type == 'row_count':
+                norm_stmt = f'{comment}{target} = {inputs[0]}.new_tensor([[float({inputs[0]}.shape[0]) if {inputs[0]}.ndim >= 1 else 1.0]], dtype=torch.float32)'
+                if needs_raw_out:
+                    return f'{norm_stmt}\n_raw_{target} = {target}'
+                return norm_stmt
+            elif ir.op_type == 'groupby_collapse':
+                keys_str = ', '.join(inputs[1:])
+                norm_stmt = f'{comment}{target} = fast_groupby_collapse({inputs[0]}, keys=[{keys_str}])'
+                if needs_raw_out:
+                    raw_kstr = ', '.join(raw_inputs[1:])
+                    return f'{norm_stmt}\n_raw_{target} = fast_groupby_collapse({raw_inputs[0]}, keys=[{raw_kstr}])'
                 return norm_stmt
             elif ir.op_type == 'similar':
                 target_info = ir.params.get('target_str', '')
@@ -2042,7 +2054,7 @@ try:
                 return f'{comment}{target} = self.p_{target}({arg_str})'
             elif ir.op_type == 'argsort':
                 desc = ir.params.get('descending', False)
-                return f'{comment}{target} = torch.argsort({inputs[0]}, dim=0, descending={desc}, stable=True).squeeze()'
+                return f'{comment}{target} = torch.argsort({inputs[0]}.reshape(-1), dim=0, descending={desc}, stable=True)'
             elif ir.op_type == 'take':
                 return f'{comment}{target} = torch.index_select({inputs[0]}, 0, {inputs[1]})'
             elif ir.op_type == 'combine_dfs':
@@ -2077,10 +2089,46 @@ try:
                 if needs_raw_out:
                     return f'{norm_stmt}\n_raw_{target} = {raw_inputs[0]}[-{n}:]'
                 return norm_stmt
+            elif ir.op_type == 'window_function':
+                func = ir.params.get('func', 'rank')
+                asc = ir.params.get('ascending', True)
+                n_part = int(ir.params.get('num_partition_keys', 0))
+                n_order = int(ir.params.get('num_order_keys', 0))
+                offset = int(ir.params.get('offset', 1))
+                fv = ir.params.get('fill_value', float('nan'))
+                fv_str = "float('nan')" if (isinstance(fv, float) and fv != fv) else repr(fv)
+                args_str = ', '.join(inputs)
+                norm_stmt = f"{comment}{target} = pp.apply_window_function({args_str}, func={repr(func)}, ascending={repr(asc)}, n_part={n_part}, n_order={n_order}, offset={offset}, fill_value={fv_str})"
+                if needs_raw_out:
+                    raw_args = ', '.join(raw_inputs)
+                    return f"{norm_stmt}\n_raw_{target} = pp.apply_window_function({raw_args}, func={repr(func)}, ascending={repr(asc)}, n_part={n_part}, n_order={n_order}, offset={offset}, fill_value={fv_str})"
+                return norm_stmt
+            elif ir.op_type == 'shift':
+                p = int(ir.params.get('periods', 1))
+                fv = ir.params.get('fill_value', float('nan'))
+                fv_str = "float('nan')" if (isinstance(fv, float) and fv != fv) else repr(fv)
+                return f'{comment}{target} = pp.apply_shift({inputs[0]} if {inputs[0]}.ndim > 1 else {inputs[0]}.view(-1, 1), periods={p}, fill_value={fv_str})'
+            elif ir.op_type == 'rolling':
+                w = int(ir.params.get('window', 3))
+                mp = ir.params.get('min_periods')
+                c = bool(ir.params.get('center', False))
+                f = ir.params.get('func', 'mean')
+                return f"{comment}{target} = pp.apply_rolling({inputs[0]} if {inputs[0]}.ndim > 1 else {inputs[0]}.view(-1, 1), window={w}, min_periods={repr(mp)}, center={c}, func={repr(f)})"
+            elif ir.op_type == 'fillna':
+                v = ir.params.get('value', 0.0)
+                return f'{comment}{target} = pp.apply_fillna({inputs[0]}, value={repr(v)})'
+            elif ir.op_type in ('cumsum', 'cummin', 'cummax'):
+                ax = int(ir.params.get('axis', 0))
+                return f"{comment}{target} = pp.apply_cumop({inputs[0]}, func={repr(ir.op_type)}, axis={ax})"
+            elif ir.op_type == 'unique':
+                return f'{comment}{target} = pp.apply_unique({inputs[0]})'
+            elif ir.op_type == 'nunique':
+                dn = bool(ir.params.get('dropna', True))
+                return f'{comment}{target} = pp.apply_nunique({inputs[0]}, dropna={dn})'
             return f'# unknown op type: {ir.op_type}'
-        needs_helper = any((ir.op_type == 'groupby_transform' for ir in ops_log.values()))
+        needs_helper = any((ir.op_type in ('groupby_transform', 'groupby_collapse') for ir in ops_log.values()))
         if needs_helper:
-            helper_code = "\ndef fast_groupby_transform(df, keys, func='mean', inverse_indices=None, num_groups=None):\n    if not keys and inverse_indices is None: return df\n    is_1d = df.ndim == 1\n    if is_1d: df = df.view(-1, 1)\n    if inverse_indices is None or num_groups is None:\n        inverse_indices, num_groups = pp.compute_static_groupby_topology(keys)\n    out_dim = df.shape[1]\n    \n    # 3. Handle Recursive/List funcs\n    if isinstance(func, list):\n        res_list = []\n        for f in func:\n            res_list.append(fast_groupby_transform(df, keys, func=f, inverse_indices=inverse_indices, num_groups=num_groups))\n        return torch.cat(res_list, dim=1)\n\n    # 4. Aggregations\n    # Common: Counts\n    ones = torch.ones(df.shape[0], 1, device=df.device, dtype=df.dtype)\n    counts = torch.zeros(num_groups, 1, device=df.device, dtype=df.dtype)\n    counts.index_add_(0, inverse_indices, ones)\n    counts_clamped = counts.clamp(min=1.0) # Avoid div by zero\n\n    res = df\n    if func == 'count':\n        # Broadcast counts back\n        res = torch.index_select(counts, 0, inverse_indices).expand(-1, out_dim)\n\n    elif func == 'sum' or func == 'mean' or func == 'std':\n        sums = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype)\n        sums.index_add_(0, inverse_indices, df)\n        \n        if func == 'sum':\n            res = torch.index_select(sums, 0, inverse_indices)\n            \n        elif func == 'mean':\n            means = sums / counts_clamped\n            res = torch.index_select(means, 0, inverse_indices)\n            \n        elif func == 'std':\n            # E[X^2] - (E[X])^2\n            sums_sq = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype)\n            sums_sq.index_add_(0, inverse_indices, df ** 2)\n            means_sq = sums_sq / counts_clamped\n            means = sums / counts_clamped\n            var = means_sq - (means ** 2)\n            var = var.clamp(min=0.0) # Numerical stability\n            stds = torch.sqrt(var + 1e-8)\n            res = torch.index_select(stds, 0, inverse_indices)\n\n    elif func == 'min':\n        mins = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype).fill_(float('inf'))\n        try:\n             mins.index_reduce_(0, inverse_indices, df, reduce='amin', include_self=False)\n        except:\n             mins = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype).fill_(float('inf'))\n             idx_expand = inverse_indices.unsqueeze(1).expand(-1, out_dim)\n             mins.scatter_reduce_(0, idx_expand, df, reduce='amin', include_self=False)\n        res = torch.index_select(mins, 0, inverse_indices)\n    \n    elif func == 'max':\n        maxs = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype).fill_(float('-inf'))\n        try:\n             maxs.index_reduce_(0, inverse_indices, df, reduce='amax', include_self=False)\n        except:\n             idx_expand = inverse_indices.unsqueeze(1).expand(-1, out_dim)\n             maxs.scatter_reduce_(0, idx_expand, df, reduce='amax', include_self=False)\n        res = torch.index_select(maxs, 0, inverse_indices)\n\n    elif isinstance(func, str) and (func == 'median' or func.startswith('quantile:')):\n        q_val = 0.5 if func == 'median' else float(func.split(':', 1)[1])\n        counts_long = counts.squeeze(1).long()\n        perm = torch.argsort(inverse_indices)\n        sg = inverse_indices[perm]\n        gs = torch.cumsum(counts_long, dim=0) - counts_long\n        rk = torch.arange(df.shape[0], device=df.device) - gs[sg]\n        max_c = int(counts_long.max().item()) if df.shape[0] > 0 else 1\n        pad_inf = torch.full((num_groups, max_c, out_dim), float('inf'), device=df.device, dtype=df.dtype)\n        pad_inf[sg, rk] = df[perm]\n        s_pad, _ = torch.sort(pad_inf, dim=1)\n        v_idx = q_val * (counts_clamped.squeeze(1) - 1.0)\n        lo = v_idx.floor().long().clamp(min=0, max=max_c - 1)\n        hi = v_idx.ceil().long().clamp(min=0, max=max_c - 1)\n        frac = (v_idx - lo.to(df.dtype)).unsqueeze(1)\n        ga = torch.arange(num_groups, device=df.device)\n        q_groups = s_pad[ga, lo] * (1.0 - frac) + s_pad[ga, hi] * frac\n        res = torch.index_select(q_groups, 0, inverse_indices)\n\n    if is_1d: return res.squeeze(1)\n    return res\n"
+            helper_code = "\ndef fast_groupby_transform(df, keys, func='mean', inverse_indices=None, num_groups=None):\n    if not keys and inverse_indices is None: return df\n    is_1d = df.ndim == 1\n    if is_1d: df = df.view(-1, 1)\n    if inverse_indices is None or num_groups is None:\n        inverse_indices, num_groups = pp.compute_static_groupby_topology(keys)\n    out_dim = df.shape[1]\n    \n    # 3. Handle Recursive/List funcs\n    if isinstance(func, list):\n        res_list = []\n        for f in func:\n            res_list.append(fast_groupby_transform(df, keys, func=f, inverse_indices=inverse_indices, num_groups=num_groups))\n        return torch.cat(res_list, dim=1)\n\n    # 4. Aggregations\n    # Common: Counts\n    ones = torch.ones(df.shape[0], 1, device=df.device, dtype=df.dtype)\n    counts = torch.zeros(num_groups, 1, device=df.device, dtype=df.dtype)\n    counts.index_add_(0, inverse_indices, ones)\n    counts_clamped = counts.clamp(min=1.0) # Avoid div by zero\n\n    res = df\n    if func == 'count':\n        # Broadcast counts back\n        res = torch.index_select(counts, 0, inverse_indices).expand(-1, out_dim)\n\n    elif func == 'sum' or func == 'mean' or func == 'std':\n        sums = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype)\n        sums.index_add_(0, inverse_indices, df)\n        \n        if func == 'sum':\n            res = torch.index_select(sums, 0, inverse_indices)\n            \n        elif func == 'mean':\n            means = sums / counts_clamped\n            res = torch.index_select(means, 0, inverse_indices)\n            \n        elif func == 'std':\n            # E[X^2] - (E[X])^2\n            sums_sq = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype)\n            sums_sq.index_add_(0, inverse_indices, df ** 2)\n            means_sq = sums_sq / counts_clamped\n            means = sums / counts_clamped\n            var = means_sq - (means ** 2)\n            var = var.clamp(min=0.0) # Numerical stability\n            stds = torch.sqrt(var + 1e-8)\n            res = torch.index_select(stds, 0, inverse_indices)\n\n    elif func == 'min':\n        mins = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype).fill_(float('inf'))\n        try:\n             mins.index_reduce_(0, inverse_indices, df, reduce='amin', include_self=False)\n        except:\n             mins = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype).fill_(float('inf'))\n             idx_expand = inverse_indices.unsqueeze(1).expand(-1, out_dim)\n             mins.scatter_reduce_(0, idx_expand, df, reduce='amin', include_self=False)\n        res = torch.index_select(mins, 0, inverse_indices)\n    \n    elif func == 'max':\n        maxs = torch.zeros(num_groups, out_dim, device=df.device, dtype=df.dtype).fill_(float('-inf'))\n        try:\n             maxs.index_reduce_(0, inverse_indices, df, reduce='amax', include_self=False)\n        except:\n             idx_expand = inverse_indices.unsqueeze(1).expand(-1, out_dim)\n             maxs.scatter_reduce_(0, idx_expand, df, reduce='amax', include_self=False)\n        res = torch.index_select(maxs, 0, inverse_indices)\n\n    elif isinstance(func, str) and (func == 'median' or func.startswith('quantile:')):\n        q_val = 0.5 if func == 'median' else float(func.split(':', 1)[1])\n        counts_long = counts.squeeze(1).long()\n        perm = torch.argsort(inverse_indices)\n        sg = inverse_indices[perm]\n        gs = torch.cumsum(counts_long, dim=0) - counts_long\n        rk = torch.arange(df.shape[0], device=df.device) - gs[sg]\n        max_c = int(counts_long.max().item()) if df.shape[0] > 0 else 1\n        pad_inf = torch.full((num_groups, max_c, out_dim), float('inf'), device=df.device, dtype=df.dtype)\n        pad_inf[sg, rk] = df[perm]\n        s_pad, _ = torch.sort(pad_inf, dim=1)\n        v_idx = q_val * (counts_clamped.squeeze(1) - 1.0)\n        lo = v_idx.floor().long().clamp(min=0, max=max_c - 1)\n        hi = v_idx.ceil().long().clamp(min=0, max=max_c - 1)\n        frac = (v_idx - lo.to(df.dtype)).unsqueeze(1)\n        ga = torch.arange(num_groups, device=df.device)\n        q_groups = s_pad[ga, lo] * (1.0 - frac) + s_pad[ga, hi] * frac\n        res = torch.index_select(q_groups, 0, inverse_indices)\n\n    if is_1d: return res.squeeze(1)\n    return res\n\ndef fast_groupby_collapse(df, keys):\n    if not keys or df.ndim == 0 or df.shape[0] == 0:\n        return df\n    is_1d = df.ndim == 1\n    if is_1d: df = df.view(-1, 1)\n    inverse_indices, num_groups = pp.compute_static_groupby_topology(keys)\n    pos = torch.arange(df.shape[0], device=df.device, dtype=torch.long)\n    first_idx = torch.full((num_groups,), df.shape[0], device=df.device, dtype=torch.long)\n    first_idx.scatter_reduce_(0, inverse_indices, pos, reduce='amin', include_self=True)\n    res = torch.index_select(df, 0, first_idx)\n    if is_1d: return res.squeeze(1)\n    return res\n"
         else:
             helper_code = ''
 

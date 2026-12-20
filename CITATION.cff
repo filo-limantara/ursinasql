@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "UrsinaSQL"
 message: "If you use UrsinaSQL in academic or engineering work, please cite both this software release and the accompanying Zenodo papers/replication bundle."
 type: software
-version: "0.1.0"
+version: "0.1.1"
 date-released: "2026-12-17"
 authors:
   - family-names: "Limantara"
@@ -23,33 +23,33 @@ keywords:
   - sql-compiler
   - first-order-logic
   - higher-order-logic
-# Phase 1 placeholders — replaced with minted Zenodo production DOIs in Phase 2
+# v0.1.0 Zenodo production DOIs (prereserved private drafts until Wave 1 publish)
 identifiers:
   - type: doi
-    value: "TBD_ZENODO_REPLICATION_DOI"
-    description: "Replication Bundle on Zenodo (Phase 2 placeholder)"
+    value: "10.5281/zenodo.25319944"
+    description: "Replication Bundle on Zenodo (v0.1.0)"
 references:
   - type: article
     title: "UrsinaSQL Paper 1: Knives vs. Scissors — Closed LL(1) Relational Grammar for Autonomous Neural Synthesis"
     authors:
       - family-names: "Limantara"
         given-names: "Filo"
-    doi: "TBD_ZENODO_PAPER1_DOI"
+    doi: "10.5281/zenodo.25319924"
   - type: article
     title: "UrsinaSQL Paper 2: Differentiable Data Independence"
     authors:
       - family-names: "Limantara"
         given-names: "Filo"
-    doi: "TBD_ZENODO_PAPER2_DOI"
+    doi: "10.5281/zenodo.25319928"
   - type: article
     title: "UrsinaSQL Paper 3: Static Single Assignment Relational Compiler"
     authors:
       - family-names: "Limantara"
         given-names: "Filo"
-    doi: "TBD_ZENODO_PAPER3_DOI"
+    doi: "10.5281/zenodo.25319936"
   - type: article
     title: "UrsinaSQL Paper 4: TabSurv-60 Empirical Multi-Model Benchmark"
     authors:
       - family-names: "Limantara"
         given-names: "Filo"
-    doi: "TBD_ZENODO_PAPER4_DOI"
+    doi: "10.5281/zenodo.25319940"

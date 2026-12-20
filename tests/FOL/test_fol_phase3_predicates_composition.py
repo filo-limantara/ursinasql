@@ -325,7 +325,7 @@ def test_generalized_connectives_iff_if_and_not_true_false_2vl_3vl():
     out_w = cur_w.to_pandas()
     conn_w.close()
     # Keeps rows 0 (a=1,b=1) and 3 (a=-1,b=-1)
-    np.testing.assert_allclose(out_w["a"].values, [1.0, 0.0, 0.0, -1.0])
+    np.testing.assert_allclose(out_w["a"].values, [1.0, -1.0])
 
     # 3) Residuated FUZZY IFF parity with EQUIVALENT WITH across product / lukasiewicz / godel
     for mode in ("product", "lukasiewicz", "godel"):

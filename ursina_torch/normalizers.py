@@ -1,4 +1,4 @@
-# HMAC-SHA256: 226ec5db151c07bbb44057c6b871c48cdb53148a8feb810cb3e48c4505d7328e
+# HMAC-SHA256: c6ff771499996345287bf130bb6adbac8babe85e6744271a8fc5c3e4b4685fa3
 from solidthon.runtime import TransactionManager
 from solidthon.system import system
 open = system.vfs.open_proxy

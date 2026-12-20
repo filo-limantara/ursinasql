@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ursinasql"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unified Relational System for Intelligent Neuro-symbolic Analytics & Relational Deep Learning Compiler"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -15,19 +15,24 @@ classifiers = [
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Database",
     "Topic :: Scientific/Engineering :: Artificial Intelligence"
 ]
 dependencies = [
     "solidthon>=0.1.0",
     "solidtm>=0.1.0",
+    "ursirag>=0.2.0",
     "torch>=2.0.0",
     "numpy>=1.24.0",
     "pandas>=1.5.0",
     "lark>=1.1.5",
-    "sqlglot>=18.0.0",
+    "sqlglot>=28.10.1,<30",
+    "xxhash>=3.0.0",
     "jinja2>=3.1.0",
-    "xxhash>=3.0.0"
+    "pyarrow>=12.0.0",
+    "scikit-learn>=1.2.0"
 ]
 
 [project.entry-points."ursinas_core.tensor_backends"]
@@ -36,7 +41,6 @@ pytorch = "ursina_torch.engine:TorchEngine"
 ursina_torch = "ursina_torch.engine:TorchEngine"
 
 [project.optional-dependencies]
-rag = ["ursirag>=0.2.0"]
 gpu = ["triton>=2.1.0; sys_platform != 'win32'"]
 dev = ["pytest>=7.0.0"]
 

@@ -1,4 +1,4 @@
-"""Verified Layer 1 documentation examples: Core UrsinaSQL, DB-API 2.0, UDTFs, and Plan 42."""
+"""Verified Layer 1 documentation examples: Core UrsinaSQL, DB-API 2.0, UDTFs, and Outer Shell."""
 
 from __future__ import annotations
 
@@ -50,10 +50,10 @@ def test_doc_layer1_pep249_quickstart():
     conn.close()
     # --8<-- [end:code]
 
-    assert len(rows) == 4
-    active = result_df[result_df["id"] > 0]
-    np.testing.assert_allclose(active["id"].values, [3.0, 4.0])
-    np.testing.assert_allclose(active["scaled_a"].values, [6.4, 9.6], rtol=1e-5)
+    assert len(rows) == 2
+    assert len(result_df) == 2
+    np.testing.assert_allclose(result_df["id"].values, [3.0, 4.0])
+    np.testing.assert_allclose(result_df["scaled_a"].values, [6.4, 9.6], rtol=1e-5)
 
 
 @doc_example(
@@ -306,16 +306,16 @@ def test_doc_layer1_olap_define_schema():
 
 
 @doc_example(
-    id="layer1.plan42_compiled_step_outer_shell",
+    id="layer1.compiled_step_outer_shell",
     layer="layer1_core",
     section="tutorials/layer1",
-    title="Plan 42: Shared Inplace Tensors & CompiledStep Isolation",
+    title="Shared Inplace Tensors & CompiledStep Isolation",
     order=40,
     grammar_rules=["config_expr", "with_clause"],
     symbols=["CompiledStep", "connect"],
     summary="Compile an SQL graph without auto-fitting (model_mode='compile') and drive explicit optimization steps over shared nn.Parameters.",
 )
-def test_doc_layer1_plan42_compiled_step():
+def test_doc_layer1_compiled_step():
     # --8<-- [start:code]
     torch.manual_seed(42)
     w_shared = nn.Parameter(torch.randn(2, 2, dtype=torch.float32) * 0.5)

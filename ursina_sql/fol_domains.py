@@ -1,5 +1,5 @@
 """
-Plan 43 Phase 2 — Strict OLAP Domain & Schema-on-Read Support (`ursina_sql/fol_domains.py`).
+Strict OLAP Domain & Schema-on-Read Support (`ursina_sql/fol_domains.py`).
 
 Implements:
   - `DomainViolationError` for strict OLAP contract enforcement.

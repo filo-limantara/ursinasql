@@ -1,4 +1,4 @@
-# HMAC-SHA256: d42fd49b1ab5cc033bd4123d880806002c707447c46e06b025e3ccd00e25ac89
+# HMAC-SHA256: 48065ad30b1b0fc477ffc4c654a7e64f5493f7c86118e06c0bf67e805fd96dc2
 from __future__ import annotations
 from solidthon.runtime import TransactionManager
 from solidthon.system import system
@@ -29,7 +29,7 @@ try:
         Uses xxhash64 if available; falls back to 64-bit blake2b.
         """
         if _HAS_XXHASH:
-            return xxhash.xxh64_intdigest(token)
+            return xxhash.xxh64_intdigest(token.encode('utf-8'))
         digest = hashlib.blake2b(token.encode('utf-8'), digest_size=8).digest()
         return int.from_bytes(digest, byteorder='little', signed=False)
 

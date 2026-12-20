@@ -31,7 +31,7 @@ from ursinas_core.context import (
     reset_default_context,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "connect",
     "UrsinasConnection",

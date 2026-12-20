@@ -1,5 +1,5 @@
+# HMAC-SHA256: dabd5767eddefdfcc5a9799fbd575e919e673a701eb4196962f9da2d64f42070
 from __future__ import annotations
-# HMAC-SHA256: ed6ef05fdf7ed6a6fc21cb822d8ee27c062fdc993852e36008f537ac396f7daf
 from solidthon.runtime import TransactionManager
 from solidthon.system import system
 open = system.vfs.open_proxy
@@ -67,8 +67,8 @@ try:
             self.order_keys = []
             self.ascending = True
 
-        def order_by(self, by: Union[str, List[str]], ascending: bool=True) -> 'Window':
-            if isinstance(by, str):
+        def order_by(self, by: Union[str, List[str], List['DataFrame']], ascending: Union[bool, List[bool]]=True) -> 'Window':
+            if not isinstance(by, list):
                 by = [by]
             keys = []
             for k in by:
@@ -81,9 +81,7 @@ try:
             return self
 
         def rank(self) -> 'DataFrame':
-            """
-            Computes rank().
-            """
+            """Computes SQL competition rank() with ties."""
             return self._apply_window_func('rank')
 
         def dense_rank(self) -> 'DataFrame':
@@ -93,38 +91,105 @@ try:
             return self._apply_window_func('row_number')
 
         def sum(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
-            """Running/Window Sum."""
+            """Running/Window Sum (full partition if no order_by, cumulative if order_by set)."""
             return self._apply_window_func('sum', col)
 
         def mean(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
-            """Window Mean."""
+            """Window Mean (full partition if no order_by, running mean if order_by set)."""
             return self._apply_window_func('mean', col)
 
+        def min(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            return self._apply_window_func('min', col)
+
+        def max(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            return self._apply_window_func('max', col)
+
+        def count(self, col: Union[str, 'DataFrame']=None) -> 'DataFrame':
+            return self._apply_window_func('count', col if col is not None else self.df[[self.df.cols[0]]])
+
         def var(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
-            """Window Variance."""
             return self._apply_window_func('var', col)
 
         def std(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
-            """Window Standard Deviation."""
             return self._apply_window_func('std', col)
 
-        def _apply_window_func(self, func_name: str, target_col: Union[str, 'DataFrame']=None) -> 'DataFrame':
-            inputs = [p.id for p in self.partition_keys]
-            params = {'num_partition_keys': len(self.partition_keys), 'func': func_name, 'ascending': self.ascending, 'num_order_keys': len(self.order_keys)}
+        def cumsum(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            return self._apply_window_func('cumsum', col)
+
+        def cummin(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            return self._apply_window_func('cummin', col)
+
+        def cummax(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            return self._apply_window_func('cummax', col)
+
+        def nunique(self, col: Union[str, 'DataFrame']) -> 'DataFrame':
+            return self._apply_window_func('nunique', col)
+
+        def lag(self, col: Union[str, 'DataFrame'], offset: int=1, fill_value: float=float('nan')) -> 'DataFrame':
+            return self._apply_window_func('lag', col, offset=offset, fill_value=fill_value)
+
+        def lead(self, col: Union[str, 'DataFrame'], offset: int=1, fill_value: float=float('nan')) -> 'DataFrame':
+            return self._apply_window_func('lead', col, offset=offset, fill_value=fill_value)
+
+        def shift(self, col: Union[str, 'DataFrame'], periods: int=1, fill_value: float=float('nan')) -> 'DataFrame':
+            return self._apply_window_func('shift', col, offset=periods, fill_value=fill_value)
+
+        def _apply_window_func(self, func_name: str, target_col: Union[str, 'DataFrame']=None, offset: int=1, fill_value: float=float('nan')) -> 'DataFrame':
+            _new_id = self.df.ctx.get_next_id('win_')
+            inputs = []
+            for p in self.partition_keys:
+                p.mk_node(_new_id)
+                inputs.append(p.id)
+            params = {
+                'num_partition_keys': len(self.partition_keys),
+                'func': func_name,
+                'ascending': self.ascending,
+                'num_order_keys': len(self.order_keys),
+                'offset': int(offset),
+                'fill_value': fill_value,
+            }
             for o in self.order_keys:
+                o.mk_node(_new_id)
                 inputs.append(o.id)
             if target_col is not None:
-                if isinstance(target_col, str):
-                    inputs.append(self.df[target_col].id)
-                else:
-                    inputs.append(target_col.id)
+                tc_obj = self.df[target_col] if isinstance(target_col, str) else target_col
+                tc_obj.mk_node(_new_id)
+                inputs.append(tc_obj.id)
                 params['has_target'] = True
             else:
                 params['has_target'] = False
-            _new_id = self.df.ctx.get_next_id()
             node = ps.IRNode(target_id=_new_id, op_type='window_function', func_name=func_name, inputs=inputs, params=params)
             self.df.ctx.register_node(node)
-            return DataFrame(ctx=self.df.ctx, cols=[func_name], types=[torch.float32], db_name=f'{func_name}_result', prev_ops=node, id=_new_id)
+            rows_hint = self.df.shape[0] if (getattr(self.df, 'shape', None) and len(self.df.shape) >= 1) else None
+            return DataFrame(ctx=self.df.ctx, cols=[func_name], types=[torch.float32], db_name=f'{func_name}_result', prev_ops=node, id=_new_id, shape=(rows_hint, 1) if rows_hint is not None else None)
+
+    class Rolling:
+        """Pandas-compatible Rolling window specification backed by SSA apply_rolling."""
+        def __init__(self, df: 'DataFrame', window: int, min_periods: Optional[int]=None, center: bool=False):
+            self.df = df
+            self.window = int(window)
+            self.min_periods = min_periods
+            self.center = bool(center)
+
+        def _apply(self, func: str) -> 'DataFrame':
+            _new_id = self.df.ctx.get_next_id('roll_')
+            self.df.mk_node(_new_id)
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='rolling',
+                func_name=func,
+                inputs=[self.df.id],
+                params={'window': self.window, 'min_periods': self.min_periods, 'center': self.center, 'func': func},
+            )
+            self.df.ctx.register_node(node)
+            return DataFrame(ctx=self.df.ctx, cols=list(self.df.cols), types=list(self.df.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.df.shape)
+
+        def mean(self) -> 'DataFrame': return self._apply('mean')
+        def sum(self) -> 'DataFrame': return self._apply('sum')
+        def min(self) -> 'DataFrame': return self._apply('min')
+        def max(self) -> 'DataFrame': return self._apply('max')
+        def std(self) -> 'DataFrame': return self._apply('std')
+        def var(self) -> 'DataFrame': return self._apply('var')
 
     class GroupBy:
 
@@ -187,6 +252,25 @@ try:
         def agg(self, func) -> 'DataFrame':
             """Alias for transform for GNN compatibility."""
             return self.transform(func)
+
+        def _window_op(self, func_name: str, **kwargs) -> 'DataFrame':
+            win = Window(self.df, self.keys)
+            return win._apply_window_func(func_name, self.df, **kwargs)
+
+        def cumsum(self) -> 'DataFrame':
+            return self._window_op('cumsum')
+
+        def cummin(self) -> 'DataFrame':
+            return self._window_op('cummin')
+
+        def cummax(self) -> 'DataFrame':
+            return self._window_op('cummax')
+
+        def shift(self, periods: int=1, fill_value: float=float('nan')) -> 'DataFrame':
+            return self._window_op('shift', offset=periods, fill_value=fill_value)
+
+        def nunique(self) -> 'DataFrame':
+            return self._window_op('nunique')
 
     def combine_dfs(*dfs):
         processed = []
@@ -336,22 +420,86 @@ try:
                 return self
             col = self.columns[0]
             t = self.select([col]).to_tensor()
-            mask = (t == 0).bool()
+            mask = (torch.isnan(t) | (t == 0)).bool() if t.is_floating_point() else (t == 0).bool()
             res = DataFrame(data={'result': mask}, ctx=self.ctx)
             res.metadata.setdefault("original_dtypes", {})['result'] = 'BOOLEAN'
             return res
 
-        def is_not_null(self) -> 'DataFrame':
-            """ Returns a DataFrame with boolean mask indicating non-nulls.
-            Null, None, or NaN are represented as 0 in tensors. """
+        def isna(self) -> 'DataFrame':
+            """Pandas-compatible null check (IEEE NaN for floating-point tensors, 0 sentinel otherwise)."""
             if not self.columns:
                 return self
             col = self.columns[0]
             t = self.select([col]).to_tensor()
-            mask = (t != 0).bool()
+            mask = torch.isnan(t).bool() if t.is_floating_point() else (t == 0).bool()
             res = DataFrame(data={'result': mask}, ctx=self.ctx)
             res.metadata.setdefault("original_dtypes", {})['result'] = 'BOOLEAN'
             return res
+
+        def isnull(self) -> 'DataFrame':
+            """Pandas-compatible alias for isna()."""
+            return self.isna()
+
+        def is_not_null(self) -> 'DataFrame':
+            """ Returns a DataFrame with boolean mask indicating non-nulls.
+            Null, None, or NaN (and legacy 0 sentinel) are treated as null. """
+            if not self.columns:
+                return self
+            col = self.columns[0]
+            t = self.select([col]).to_tensor()
+            mask = (~torch.isnan(t) & (t != 0)).bool() if t.is_floating_point() else (t != 0).bool()
+            res = DataFrame(data={'result': mask}, ctx=self.ctx)
+            res.metadata.setdefault("original_dtypes", {})['result'] = 'BOOLEAN'
+            return res
+
+        def is_notnull(self) -> 'DataFrame':
+            """Alias for is_not_null()."""
+            return self.is_not_null()
+
+        def notna(self) -> 'DataFrame':
+            """Pandas-compatible non-null check (non-NaN for floating-point tensors, != 0 otherwise)."""
+            if not self.columns:
+                return self
+            col = self.columns[0]
+            t = self.select([col]).to_tensor()
+            mask = (~torch.isnan(t)).bool() if t.is_floating_point() else (t != 0).bool()
+            res = DataFrame(data={'result': mask}, ctx=self.ctx)
+            res.metadata.setdefault("original_dtypes", {})['result'] = 'BOOLEAN'
+            return res
+
+        def notnull(self) -> 'DataFrame':
+            """Pandas-compatible alias for notna()."""
+            return self.notna()
+
+        def fillna(self, value: float=0.0) -> 'DataFrame':
+            """Pandas-compatible fillna backed by SSA apply_fillna."""
+            _new_id = self.ctx.get_next_id('fill_')
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='fillna', func_name='fillna', inputs=[self.id], params={'value': value})
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=list(self.cols), types=list(self.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+
+        def astype(self, dtype) -> 'DataFrame':
+            """Pandas-compatible alias for cast_to()."""
+            dtype_map = {
+                float: 'torch.float32',
+                int: 'torch.int64',
+                bool: 'torch.bool',
+                'float': 'torch.float32',
+                'float32': 'torch.float32',
+                'float64': 'torch.float64',
+                'double': 'torch.float64',
+                'int': 'torch.int64',
+                'int32': 'torch.int32',
+                'int64': 'torch.int64',
+                'long': 'torch.int64',
+                'bool': 'torch.bool',
+            }
+            if isinstance(dtype, torch.dtype):
+                target_type = str(dtype)
+            else:
+                target_type = dtype_map.get(dtype, dtype_map.get(str(dtype).lower(), str(dtype)))
+            return self.cast_to(target_type)
 
         def _get_semantic_type(self, col=None):
             if col is None and getattr(self, "cols", None):
@@ -571,6 +719,48 @@ try:
                 res._mask_tensor = self._mask_tensor
             return res
 
+        def count(self) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id()
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='row_count', func_name='row_count', inputs=[self.id])
+            self.ctx.register_node(node)
+            col_name = f'{self.cols[0]}_count' if len(self.cols) == 1 else f'{self.db_name}_count'
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=[torch.float32], db_name=f'{self.db_name}_count', prev_ops=node, id=_new_id, shape=(1, 1))
+
+        def collapse_by_keys(self, keys: List['DataFrame']) -> 'DataFrame':
+            """Collapse rows to 1 representative row per unique group key tuple (first occurrence)."""
+            if not keys:
+                return self
+            _new_id = self.ctx.get_next_id('gb_col_')
+            self.mk_node(_new_id)
+            key_ids = []
+            for k in keys:
+                k.mk_node(_new_id)
+                key_ids.append(k.id)
+            node = ps.IRNode(
+                target_id=_new_id,
+                op_type='groupby_collapse',
+                func_name='groupby_collapse',
+                inputs=[self.id] + key_ids,
+                params={'num_keys': len(key_ids)},
+            )
+            self.ctx.register_node(node)
+            col_dim = self.shape[1] if (self.shape and len(self.shape) > 1 and self.shape[1] is not None) else len(self.cols)
+            res = self.__class__(
+                ctx=self.ctx,
+                cols=list(self.cols),
+                types=list(self.types),
+                db_name=_new_id,
+                prev_ops=node,
+                id=_new_id,
+                shape=(None, col_dim),
+            )
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
+            return res
+
         def sum(self) -> 'DataFrame':
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
@@ -607,23 +797,108 @@ try:
             out_type = [self.types[0]] if self.types else [torch.float32]
             return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_max', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
 
-        def std(self, unbiased=True) -> 'DataFrame':
+        def std(self, ddof: int=1, unbiased: Optional[bool]=None) -> 'DataFrame':
+            eff_unbiased = bool(unbiased) if unbiased is not None else (ddof != 0)
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
-            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.std', inputs=[self.id], params={'unbiased': unbiased})
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.std', inputs=[self.id], params={'unbiased': eff_unbiased})
             self.ctx.register_node(node)
             col_name = f'{self.cols[0]}_std' if len(self.cols) == 1 else f'{self.db_name}_std'
             out_type = [self.types[0]] if self.types else [torch.float32]
             return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_std', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
 
-        def var(self, unbiased=True) -> 'DataFrame':
+        def var(self, ddof: int=1, unbiased: Optional[bool]=None) -> 'DataFrame':
+            eff_unbiased = bool(unbiased) if unbiased is not None else (ddof != 0)
             _new_id = self.ctx.get_next_id()
             self.mk_node(_new_id)
-            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.var', inputs=[self.id], params={'unbiased': unbiased})
+            node = ps.IRNode(target_id=_new_id, op_type='unary_op', func_name='torch.var', inputs=[self.id], params={'unbiased': eff_unbiased})
             self.ctx.register_node(node)
             col_name = f'{self.cols[0]}_var' if len(self.cols) == 1 else f'{self.db_name}_var'
             out_type = [self.types[0]] if self.types else [torch.float32]
             return self.__class__(ctx=self.ctx, cols=[col_name], types=out_type, db_name=f'{self.db_name}_var', prev_ops=node, id=_new_id, shape=(1, 1) if self.shape else None)
+
+        def cumsum(self, axis: int=0) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id('cs_')
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='cumsum', func_name='cumsum', inputs=[self.id], params={'axis': int(axis)})
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=list(self.cols), types=list(self.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+
+        def cummin(self, axis: int=0) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id('cmin_')
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='cummin', func_name='cummin', inputs=[self.id], params={'axis': int(axis)})
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=list(self.cols), types=list(self.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+
+        def cummax(self, axis: int=0) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id('cmax_')
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='cummax', func_name='cummax', inputs=[self.id], params={'axis': int(axis)})
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=list(self.cols), types=list(self.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+
+        def shift(self, periods: int=1, fill_value: float=float('nan')) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id('shf_')
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='shift', func_name='shift', inputs=[self.id], params={'periods': int(periods), 'fill_value': fill_value})
+            self.ctx.register_node(node)
+            return self.__class__(ctx=self.ctx, cols=list(self.cols), types=list(self.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+
+        def rolling(self, window: int, min_periods: Optional[int]=None, center: bool=False) -> Rolling:
+            return Rolling(self, window=window, min_periods=min_periods, center=center)
+
+        def drop_duplicates(self, subset: Optional[Union[str, List[str]]]=None, keep: str='first') -> 'DataFrame':
+            if subset is None:
+                return self.distinct()
+            cols = [subset] if isinstance(subset, str) else list(subset)
+            return self.collapse_by_keys([self[c] for c in cols])
+
+        def unique(self) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id('uniq_')
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='unique', func_name='unique', inputs=[self.id])
+            self.ctx.register_node(node)
+            col_name = self.cols[0] if self.cols else 'unique'
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=[self.types[0] if self.types else torch.float32], db_name=_new_id, prev_ops=node, id=_new_id, shape=(None, 1))
+
+        def nunique(self, dropna: bool=True) -> 'DataFrame':
+            _new_id = self.ctx.get_next_id('nuniq_')
+            self.mk_node(_new_id)
+            node = ps.IRNode(target_id=_new_id, op_type='nunique', func_name='nunique', inputs=[self.id], params={'dropna': bool(dropna)})
+            self.ctx.register_node(node)
+            col_name = f'{self.cols[0]}_nunique' if len(self.cols) == 1 else f'{self.db_name}_nunique'
+            return self.__class__(ctx=self.ctx, cols=[col_name], types=[torch.float32], db_name=_new_id, prev_ops=node, id=_new_id, shape=(1, 1))
+
+        def intersect(self, other: 'DataFrame') -> 'DataFrame':
+            """Exact distinct row-set intersection on matching columns."""
+            if self.cols != other.cols:
+                raise ValueError(f'Cannot intersect DataFrames with different columns: {self.cols} vs {other.cols}')
+            if not self.columns:
+                return self
+            t1 = self.to_tensor()
+            t2 = other.to_tensor()
+            if t1.ndim == 1:
+                t1 = t1.view(-1, 1)
+            if t2.ndim == 1:
+                t2 = t2.view(-1, 1)
+            u1 = torch.unique(t1, dim=0) if t1.shape[0] > 0 else t1
+            u2 = torch.unique(t2, dim=0) if t2.shape[0] > 0 else t2
+            if u1.shape[0] == 0 or u2.shape[0] == 0:
+                empty = torch.empty((0, t1.shape[1]), dtype=t1.dtype, device=t1.device)
+                return DataFrame(data={c: empty[:, i:i + 1] for i, c in enumerate(self.cols)}, ctx=self.ctx)
+            if u1.shape[1] == 1:
+                mask = torch.isin(u1[:, 0], u2[:, 0])
+                common = u1[mask]
+            else:
+                comb = torch.cat([u1, u2], dim=0)
+                uniq_vals, counts = torch.unique(comb, dim=0, return_counts=True)
+                common = uniq_vals[counts >= 2]
+            new_data = {c: common[:, i:i + 1] for i, c in enumerate(self.cols)}
+            res = DataFrame(data=new_data, ctx=self.ctx)
+            res._col_meta = getattr(self, '_col_meta', {}).copy()
+            res.metadata = getattr(self, 'metadata', {}).copy()
+            return res
 
         def quantile(self, q: float = 0.5) -> 'DataFrame':
             q_val = float(q)
@@ -918,6 +1193,13 @@ try:
             self.columns = Index(self.cols)
             self.is_parameter = is_parameter or requires_grad
             self._mask_tensor = None
+            if locals().get('is_symbolic') and locals().get('processed_vals'):
+                _masks = [getattr(pv, '_mask_tensor', None) for pv in processed_vals if isinstance(pv, (ps.DF, DataFrame))]
+                _non_none = [m for m in _masks if m is not None]
+                if _non_none:
+                    _base_m = _non_none[0]
+                    if all(m.shape == _base_m.shape and torch.equal(m, _base_m) for m in _non_none[1:]):
+                        self._mask_tensor = _base_m
             self.chunk_size = None
 
         @property
@@ -992,6 +1274,8 @@ try:
                 res.shape = res._data_tensor.shape
             if hasattr(self, '_dictionary'):
                 res._dictionary = self._dictionary
+            if hasattr(self, '_mask_tensor'):
+                res._mask_tensor = self._mask_tensor
             return res
 
         def _preview_head(self, n=5):
@@ -1339,9 +1623,18 @@ try:
                 if i < data.shape[1]:
                     val = data[:, i].detach().cpu().numpy()
                     mappings = self.metadata.get('string_mappings', {})
-                    if col in mappings:
+                    if col in mappings and mappings[col]:
                         m = mappings[col]
-                        df_dict[col] = [m[int(round(v)) - 1] if 0 <= int(round(v)) - 1 < len(m) else None for v in val]
+                        m_len = len(m)
+                        m_arr = np.empty(m_len + 1, dtype=object)
+                        m_arr[0] = None
+                        m_arr[1:] = m
+                        finite = np.isfinite(val)
+                        idx = np.zeros(val.shape, dtype=np.int64)
+                        if finite.any():
+                            r = np.rint(val[finite]).astype(np.int64) - 1
+                            idx[finite] = np.where((r >= 0) & (r < m_len), r + 1, 0)
+                        df_dict[col] = m_arr[idx]
                     else:
                         df_dict[col] = val
             return pd.DataFrame(df_dict)
@@ -1384,6 +1677,8 @@ try:
                 res._data_tensor = self._data_tensor.squeeze(dim)
             if hasattr(self, '_dictionary'):
                 res._dictionary = self._dictionary
+            if hasattr(self, '_mask_tensor'):
+                res._mask_tensor = self._mask_tensor
             return res
 
         def _slice_channels(self, idxs: list[int], as_series: bool) -> Union['DataFrame', 'Series']:
@@ -1488,6 +1783,10 @@ try:
                 series_obj._col_meta = getattr(ret, '_col_meta', {}).copy()
                 if getattr(ret, '_col_widths', None):
                     series_obj._col_widths = ret._col_widths.copy()
+                if hasattr(ret, '_mask_tensor'):
+                    series_obj._mask_tensor = ret._mask_tensor
+                elif hasattr(self, '_mask_tensor'):
+                    series_obj._mask_tensor = self._mask_tensor
                 return series_obj
             elif isinstance(key, (Series, DataFrame, torch.Tensor)):
                 mask_data = None
@@ -2377,7 +2676,7 @@ try:
                         right = idx + 0.5
                 else:
                     import xxhash
-                    h = xxhash.xxh3_64_intdigest(right)
+                    h = xxhash.xxh3_64_intdigest(right.encode('utf-8'))
                     if h >= 2**63:
                         h -= 2**64
                     right = h
@@ -2392,7 +2691,7 @@ try:
                         left = idx + 0.5
                 else:
                     import xxhash
-                    h = xxhash.xxh3_64_intdigest(left)
+                    h = xxhash.xxh3_64_intdigest(left.encode('utf-8'))
                     if h >= 2**63:
                         h -= 2**64
                     left = h
@@ -3020,6 +3319,8 @@ try:
             res = DataFrame(ctx=self.ctx, cols=self.cols, types=self.types, db_name=_new_id, prev_ops=node, id=_new_id, shape=(None, col_dim))
             res._col_meta = getattr(self, '_col_meta', {}).copy()
             res.metadata = getattr(self, 'metadata', {}).copy()
+            if getattr(self, '_col_widths', None):
+                res._col_widths = self._col_widths.copy()
             return res
 
         def get_embedding(self, dim: int = 8) -> 'DataFrame':
@@ -3149,23 +3450,35 @@ try:
             """No-op in symbolic graph, but useful for semantics? Or maybe re-sort?"""
             return self
 
-        def sort_values(self, by, ascending: bool=True) -> 'DataFrame':
+        def sort_values(self, by, axis: int=0, ascending: Union[bool, List[bool]]=True, na_position: str='last') -> 'DataFrame':
             """
-            Sort DataFrame by column(s) or Series.
-            Uses stable argsort.
+            Sort DataFrame by column(s) or Series (supports per-column ascending flags).
+            Uses stable argsort and permutes any remaining non-string key Series across passes.
             """
             if not isinstance(by, list):
                 by = [by]
+            if isinstance(ascending, bool):
+                asc_list = [ascending] * len(by)
+            else:
+                asc_list = list(ascending)
+                if len(asc_list) < len(by):
+                    asc_list.extend([True] * (len(by) - len(asc_list)))
             sorted_df = self
-            for col_or_name in reversed(by):
+            key_items = list(by)
+            for idx in range(len(key_items) - 1, -1, -1):
+                col_or_name = key_items[idx]
+                asc = bool(asc_list[idx])
                 if isinstance(col_or_name, str):
                     col = sorted_df[col_or_name]
                 else:
                     col = col_or_name
                 _new_id = self.ctx.get_next_id()
-                self.ctx.register_node(ps.IRNode(target_id=_new_id, op_type='argsort', func_name='torch.argsort', inputs=[col.id], params={'descending': not ascending, 'stable': True}))
-                indices_node = ps.IRNode(target_id=_new_id, op_type='argsort', func_name='argsort', inputs=[], params={})
+                self.ctx.register_node(ps.IRNode(target_id=_new_id, op_type='argsort', func_name='torch.argsort', inputs=[col.id], params={'descending': not asc, 'stable': True}))
                 sorted_df = sorted_df.take(_new_id)
+                # Permute any earlier non-string key Series so subsequent passes sort aligned rows
+                for j in range(idx):
+                    if not isinstance(key_items[j], str) and hasattr(key_items[j], 'take'):
+                        key_items[j] = key_items[j].take(_new_id)
             return sorted_df
 
         def take(self, indices: Union[str, list[int], torch.Tensor]) -> 'DataFrame':
@@ -3222,16 +3535,19 @@ try:
             res.metadata.setdefault("original_dtypes", {})[res.cols[0]] = "FUZZYMV"
             return res
 
-        def partition_by(self, cols: Union[str, List[str]]) -> 'Window':
+        def partition_by(self, cols: Union[str, List[Union[str, 'DataFrame']]]) -> 'Window':
             """
-            Create a Window object partitioned by the given columns.
+            Create a Window object partitioned by the given columns or Series.
             synonym: over(partition_by=...)
             """
-            if isinstance(cols, str):
+            if not isinstance(cols, list):
                 cols = [cols]
             keys = []
             for c in cols:
-                keys.append(self[c])
+                if isinstance(c, str):
+                    keys.append(self[c])
+                else:
+                    keys.append(c)
             return Window(self, keys)
 
         def groupby(self, by: Union[str, List[str], List['DataFrame']]) -> GroupBy:
@@ -3365,7 +3681,15 @@ try:
                             for k, v in self._temp_init_data.items():
                                 if isinstance(v, torch.Tensor):
                                     forward_kwargs[k] = v
-                        self._data_tensor = model(**forward_kwargs)
+                        _needs_grad = any(
+                            isinstance(v, torch.Tensor) and v.requires_grad
+                            for v in forward_kwargs.values()
+                        ) or any(p.requires_grad for p in model.parameters())
+                        if _needs_grad:
+                            self._data_tensor = model(**forward_kwargs)
+                        else:
+                            with torch.no_grad():
+                                self._data_tensor = model(**forward_kwargs)
                         if hasattr(self, '_temp_init_data'):
                             del self._temp_init_data
                     except Exception as e:

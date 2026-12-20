@@ -1,4 +1,4 @@
-"""Plan 42 Phase 4 Flagship (#174) — Outer MCTS (`ursinasql.lark`) + Inner UrsinaSQL Test-Time Training for ARC-AGI Grids."""
+"""Outer MCTS (`ursinasql.lark`) + Inner UrsinaSQL Test-Time Training for ARC-AGI Grids."""
 
 from __future__ import annotations
 

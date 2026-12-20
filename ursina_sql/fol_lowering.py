@@ -1,7 +1,7 @@
 """
-Plan 43 — FOL Guard Engine & Lowering Infrastructure (`ursina_sql/fol_lowering.py`).
+FOL Guard Engine & Lowering Infrastructure (`ursina_sql/fol_lowering.py`).
 
-Phase 1 provides the static verification & security safety rails (GUARD-01..04):
+Static verification & security safety rails (GUARD-01..04) and bottom-up lowering:
   1. Pure Declarative Core scoping checks (forbids mutable/duplicate LET rebinding
      and post-query declarations).
   2. Declaration DAG dependency & cycle analysis (rejects cycles in LET/FUNCTION/DOMAIN
@@ -268,7 +268,7 @@ def validate_fol_guards(
     known_domains: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Execute all Plan 43 Phase 1 compiler & security guards on a parsed SQLGlot AST.
+    Execute all FOL compiler & security guards on a parsed SQLGlot AST.
 
     Raises `UrsinasCompilerError` on any violation of GUARD-01..GUARD-04.
     """
@@ -1094,7 +1094,7 @@ def _infer_relation_output_arity(body: Optional[exp.Expression]) -> Optional[int
 
 def lower_fol_phase2(ast_root: Optional[exp.Expression], query_str: str = "") -> Optional[exp.Expression]:
     """
-    Lower Plan 43 Phase 2 declarations (`LET`, `DEFINE DOMAIN`, `DEFINE SCHEMA ON`,
+    Lower FOL declarations (`LET`, `DEFINE DOMAIN`, `DEFINE SCHEMA ON`,
     `DEFINE RELATION`, `CHECK_DOMAIN`, `DOMAIN_LOSS`) into pure acyclic CTEs & tensor ops.
     """
     if ast_root is None or not isinstance(ast_root, exp.Expression):

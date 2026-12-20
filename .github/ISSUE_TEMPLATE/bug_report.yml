@@ -1,0 +1,70 @@
+name: Bug Report
+description: Report a reproducible bug, compiler error, or numerical/gradient mismatch in UrsinaSQL.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **UrsinaSQL**! Please provide a minimal reproducible example so we can isolate the issue quickly.
+
+  - type: input
+    id: version
+    attributes:
+      label: UrsinaSQL Version
+      description: Output of `python -c "import ursinasql; print(ursinasql.__version__)"`
+      placeholder: "0.1.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Runtime Environment
+      options:
+        - Google Colab (T4 GPU)
+        - Linux (CUDA GPU)
+        - Linux (CPU only)
+        - Windows (CUDA GPU)
+        - Windows (CPU only)
+        - macOS (CPU / MPS)
+    validations:
+      required: true
+
+  - type: input
+    id: stack_versions
+    attributes:
+      label: Python / PyTorch / sqlglot Versions
+      placeholder: "Python 3.13.18, PyTorch 2.14.1+cu130, sqlglot 28.x"
+    validations:
+      required: false
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducible Example
+      description: Include the smallest Python + SQL snippet that reproduces the bug.
+      render: python
+      placeholder: |
+        import ursinasql as uql
+        # Paste minimal SQL + Python snippet here
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual_vs_expected
+    attributes:
+      label: Actual vs. Expected Behavior
+      description: Paste any traceback, compiler guard code (e.g. GUARD-03, HOL-03), or numerical/gradient discrepancy.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I removed any API keys, credentials, or private datasets from this report.
+          required: true
+        - label: I checked existing issues and Discussions to avoid duplicates.
+          required: false

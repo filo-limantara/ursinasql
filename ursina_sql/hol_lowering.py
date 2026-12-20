@@ -1,7 +1,7 @@
 """
-Plan 43b Phase 1 — Capture-Avoiding Beta-Reduction & Closure Inlining (`ursina_sql/hol_lowering.py`).
+Capture-Avoiding Beta-Reduction & Closure Inlining (`ursina_sql/hol_lowering.py`).
 
-Statically compiles Phase 1 Higher-Order Logic constructs into flat first-order SQL / FOL ASTs
+Statically compiles Higher-Order Logic constructs into flat first-order SQL / FOL ASTs
 right before `fol_lowering.lower_fol_phase2`:
   - Inline `LAMBDA (x, ...) [->] expr` expressions and anonymous `CallableSpec` registration
   - Higher-order `DEFINE FUNCTION` and higher-order `DEFINE PREDICATE` inlining (excluding `RETURNS TABLE`)

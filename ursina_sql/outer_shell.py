@@ -1,4 +1,4 @@
-"""Plan 42 Phase 4 — Fuel-Bounded Outer Shell & Persistent Multi-Optimizer Runtime.
+"""Fuel-Bounded Outer Shell & Persistent Multi-Optimizer Runtime.
 
 Architecture:
 - **Total Differentiable Inner Core** (SQL queries with `REPEAT K` / `SCAN K` / `MAX_DEPTH K`):

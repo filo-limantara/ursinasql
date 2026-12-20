@@ -1,5 +1,5 @@
 """
-Plan 43 Phase 0 — Truth-Type Lattice, Residuated T-Norm Primitives, and HOL-Ready Callable Metadata.
+Truth-Type Lattice, Residuated T-Norm Primitives, and HOL-Ready Callable Metadata.
 
 Implements the mathematical foundation for Graded Multi-Modal FOL in UrsinaSQL:
   BOOL {0, 1} -> FUZZY [0, 1] -> NEUTROSOPHIC [0, 1]^3 (reserved)
