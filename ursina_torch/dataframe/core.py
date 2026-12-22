@@ -1,4 +1,4 @@
-# HMAC-SHA256: dabd5767eddefdfcc5a9799fbd575e919e673a701eb4196962f9da2d64f42070
+# HMAC-SHA256: efdf91704596d25ec08b7ae8d2b22fe5060f29d143919bfe1f46d67811776c8b
 from __future__ import annotations
 from solidthon.runtime import TransactionManager
 from solidthon.system import system
@@ -413,6 +413,74 @@ try:
                     new_tensor = mapping[old_tensor.long()]
                     self._data_tensor[:, col_idx] = new_tensor.to(self._data_tensor.dtype)
 
+        def _propagate_metadata_to(
+            self,
+            target: 'DataFrame',
+            *,
+            col_map: Optional[Dict[str, str]] = None,
+            copy_widths: bool = True,
+        ) -> 'DataFrame':
+            """Copy column-level metadata without aliasing nested dicts/lists."""
+            src_meta = getattr(self, 'metadata', None) or {}
+            dst_meta = getattr(target, 'metadata', None)
+            if not isinstance(dst_meta, dict):
+                dst_meta = {}
+                target.metadata = dst_meta
+
+            per_col_keys = ('string_mappings', 'original_dtypes', 'source_ids', 'one_hot_groups')
+            if col_map is None:
+                for k, v in src_meta.items():
+                    if k in per_col_keys and isinstance(v, dict):
+                        cloned = {}
+                        for ck, cv in v.items():
+                            cloned[ck] = list(cv) if isinstance(cv, list) else (dict(cv) if isinstance(cv, dict) else cv)
+                        dst_meta[k] = cloned
+                    elif isinstance(v, dict):
+                        dst_meta[k] = dict(v)
+                    elif isinstance(v, list):
+                        dst_meta[k] = list(v)
+                    else:
+                        dst_meta[k] = v
+                src_cm = getattr(self, '_col_meta', None)
+                if isinstance(src_cm, dict):
+                    target._col_meta = {ck: dict(cv) if isinstance(cv, dict) else cv for ck, cv in src_cm.items()}
+                if copy_widths:
+                    src_cw = getattr(self, '_col_widths', None)
+                    if isinstance(src_cw, dict):
+                        target._col_widths = dict(src_cw)
+                if hasattr(self, '_dictionary'):
+                    target._dictionary = self._dictionary
+            else:
+                for k in per_col_keys:
+                    src_sub = src_meta.get(k)
+                    if isinstance(src_sub, dict):
+                        dst_sub = dst_meta.setdefault(k, {})
+                        for src_c, dst_c in col_map.items():
+                            if src_c in src_sub:
+                                cv = src_sub[src_c]
+                                dst_sub[dst_c] = list(cv) if isinstance(cv, list) else (dict(cv) if isinstance(cv, dict) else cv)
+                src_cm = getattr(self, '_col_meta', None)
+                if isinstance(src_cm, dict) and src_cm:
+                    dst_cm = getattr(target, '_col_meta', None)
+                    if not isinstance(dst_cm, dict):
+                        dst_cm = {}
+                        target._col_meta = dst_cm
+                    for src_c, dst_c in col_map.items():
+                        if src_c in src_cm:
+                            cv = src_cm[src_c]
+                            dst_cm[dst_c] = dict(cv) if isinstance(cv, dict) else cv
+                if copy_widths:
+                    src_cw = getattr(self, '_col_widths', None)
+                    if isinstance(src_cw, dict) and src_cw:
+                        dst_cw = getattr(target, '_col_widths', None)
+                        if not isinstance(dst_cw, dict):
+                            dst_cw = {}
+                            target._col_widths = dst_cw
+                        for src_c, dst_c in col_map.items():
+                            if src_c in src_cw:
+                                dst_cw[dst_c] = src_cw[src_c]
+            return target
+
         def is_null(self) -> 'DataFrame':
             """ Returns a DataFrame with boolean mask indicating nulls. 
             Null, None, or NaN are represented as 0 in tensors. """
@@ -477,7 +545,8 @@ try:
             self.mk_node(_new_id)
             node = ps.IRNode(target_id=_new_id, op_type='fillna', func_name='fillna', inputs=[self.id], params={'value': value})
             self.ctx.register_node(node)
-            return self.__class__(ctx=self.ctx, cols=list(self.cols), types=list(self.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+            res = self.__class__(ctx=self.ctx, cols=list(self.cols), types=list(self.types), db_name=_new_id, prev_ops=node, id=_new_id, shape=self.shape)
+            return self._propagate_metadata_to(res)
 
         def astype(self, dtype) -> 'DataFrame':
             """Pandas-compatible alias for cast_to()."""
@@ -860,7 +929,10 @@ try:
             node = ps.IRNode(target_id=_new_id, op_type='unique', func_name='unique', inputs=[self.id])
             self.ctx.register_node(node)
             col_name = self.cols[0] if self.cols else 'unique'
-            return self.__class__(ctx=self.ctx, cols=[col_name], types=[self.types[0] if self.types else torch.float32], db_name=_new_id, prev_ops=node, id=_new_id, shape=(None, 1))
+            res = self.__class__(ctx=self.ctx, cols=[col_name], types=[self.types[0] if self.types else torch.float32], db_name=_new_id, prev_ops=node, id=_new_id, shape=(None, 1))
+            if self.cols and col_name in self.cols:
+                self._propagate_metadata_to(res, col_map={col_name: col_name})
+            return res
 
         def nunique(self, dropna: bool=True) -> 'DataFrame':
             _new_id = self.ctx.get_next_id('nuniq_')
@@ -886,7 +958,8 @@ try:
             u2 = torch.unique(t2, dim=0) if t2.shape[0] > 0 else t2
             if u1.shape[0] == 0 or u2.shape[0] == 0:
                 empty = torch.empty((0, t1.shape[1]), dtype=t1.dtype, device=t1.device)
-                return DataFrame(data={c: empty[:, i:i + 1] for i, c in enumerate(self.cols)}, ctx=self.ctx)
+                res = DataFrame(data={c: empty[:, i:i + 1] for i, c in enumerate(self.cols)}, ctx=self.ctx)
+                return self._propagate_metadata_to(res)
             if u1.shape[1] == 1:
                 mask = torch.isin(u1[:, 0], u2[:, 0])
                 common = u1[mask]
@@ -1256,7 +1329,7 @@ try:
                 res.shape = res._data_tensor.shape
             if hasattr(self, '_dictionary'):
                 res._dictionary = self._dictionary
-            return res
+            return self._propagate_metadata_to(res)
 
         def tail(self, n: int=5) -> 'DataFrame':
             """Selects last N rows (SSA op)."""
@@ -1276,7 +1349,7 @@ try:
                 res._dictionary = self._dictionary
             if hasattr(self, '_mask_tensor'):
                 res._mask_tensor = self._mask_tensor
-            return res
+            return self._propagate_metadata_to(res)
 
         def _preview_head(self, n=5):
             """Standard preview logic."""
@@ -1822,7 +1895,7 @@ try:
                 if hasattr(self, '_data_tensor') and self._data_tensor is not None:
                     ret._data_tensor = self._data_tensor[key]
                     ret.shape = ret._data_tensor.shape
-                return ret
+                return self._propagate_metadata_to(ret)
             else:
                 ret = self.select(cols=key)
                 if hasattr(self, '_data_tensor'):
@@ -2879,7 +2952,9 @@ try:
                     new_cols.append(f'c{k}')
                     new_types.append(torch.float32)
             cols_idx_str = ', '.join(map(str, indices))
-            return self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=None, prev_ops=ps.IRNode(target_id=_new_id, op_type='select', func_name='select', inputs=[self.id], params={'cols_idx': cols_idx_str}), id=_new_id)
+            res = self.__class__(ctx=self.ctx, cols=new_cols, types=new_types, db_name=None, prev_ops=ps.IRNode(target_id=_new_id, op_type='select', func_name='select', inputs=[self.id], params={'cols_idx': cols_idx_str}), id=_new_id)
+            col_map = {source_cols[i]: new_cols[k] for k, i in enumerate(indices) if 0 <= i < len(source_cols)}
+            return self._propagate_metadata_to(res, col_map=col_map)
 
         def linear(self, out_features: int, name: str=None, bias: bool=True) -> DataFrame:
             """
@@ -3253,6 +3328,43 @@ try:
             left_keys = self[left_on]
             right_keys = right[right_on]
 
+            # Align right join-key string codes to left vocabulary when both sides carry
+            # differing string_mappings. Leaves right's data tensor untouched so output
+            # columns still decode cleanly with right's original string_mappings.
+            if how != 'cross' and left_on and right_on and len(left_on) == len(right_on):
+                l_smaps = (getattr(self, 'metadata', None) or {}).get('string_mappings', {}) or {}
+                r_smaps = (getattr(right, 'metadata', None) or {}).get('string_mappings', {}) or {}
+                aligned_rk_cols = []
+                needs_rk_remap = False
+                for lc, rc in zip(left_on, right_on):
+                    l_map = l_smaps.get(lc)
+                    r_map = r_smaps.get(rc)
+                    if (
+                        isinstance(l_map, (list, tuple))
+                        and isinstance(r_map, (list, tuple))
+                        and l_map
+                        and r_map
+                        and list(l_map) != list(r_map)
+                    ):
+                        l_lookup = {s: float(idx + 1) for idx, s in enumerate(l_map)}
+                        lut = [-999999.0] + [
+                            l_lookup.get(s, float(-1000001 - j)) for j, s in enumerate(r_map)
+                        ]
+                        lut_spec = ','.join(str(x) for x in lut)
+                        rk_col = right[rc]
+                        remapped = rk_col.custom_op('FOL_REMAP_STR_CODES', [rk_col, repr(lut_spec)])
+                        remapped.shape = getattr(rk_col, 'shape', None)
+                        aligned_rk_cols.append(remapped)
+                        needs_rk_remap = True
+                    else:
+                        aligned_rk_cols.append(right[rc])
+                if needs_rk_remap:
+                    if len(aligned_rk_cols) == 1:
+                        right_keys = aligned_rk_cols[0]
+                    else:
+                        from ..conversion import concat as _conv_concat
+                        right_keys = _conv_concat(aligned_rk_cols, axis=1)
+
             _new_id = self.ctx.get_next_id()
             self.ctx.register_node(ps.IRNode(target_id=_new_id, op_type='merge', func_name='merge', inputs=[self.id, right.id, left_keys.id, right_keys.id], params={'how': how, 'left_on': left_on, 'right_on': right_on}))
             left_cols = list(self.cols) if self.cols else [f'{self.id}_c{i}' for i in range(self.shape[1] if self.shape else 1)]
@@ -3287,6 +3399,8 @@ try:
                 merged_col_widths[right_target_cols[i]] = right_widths.get(col, 1)
 
             res._col_widths = merged_col_widths
+            self._propagate_metadata_to(res, col_map={c: c for c in left_cols}, copy_widths=False)
+            right._propagate_metadata_to(res, col_map=dict(zip(right_cols, right_target_cols)), copy_widths=False)
             return res
 
         def join(self, other: 'DataFrame', on=None, how='left', lsuffix='', rsuffix='') -> 'DataFrame':
@@ -3498,7 +3612,8 @@ try:
             else:
                 indices_id = indices
             _new_id = self.ctx.get_next_id()
-            return DataFrame(ctx=self.ctx, cols=self.cols, types=self.types, db_name=f'{self.db_name}_sorted', prev_ops=ps.IRNode(target_id=_new_id, op_type='take', func_name='index_select', inputs=[self.id, indices_id], params={'dim': 0}), id=_new_id)
+            res = DataFrame(ctx=self.ctx, cols=self.cols, types=self.types, db_name=f'{self.db_name}_sorted', prev_ops=ps.IRNode(target_id=_new_id, op_type='take', func_name='index_select', inputs=[self.id, indices_id], params={'dim': 0}), id=_new_id)
+            return self._propagate_metadata_to(res)
 
         def is_similar(self, other: Any) -> 'DataFrame':
             target_str = str(other.id) if hasattr(other, 'id') else str(other)
