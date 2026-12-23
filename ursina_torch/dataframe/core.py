@@ -1,4 +1,4 @@
-# HMAC-SHA256: efdf91704596d25ec08b7ae8d2b22fe5060f29d143919bfe1f46d67811776c8b
+# HMAC-SHA256: a8cada6004b69b5e898c6f9a11af64446a1793f4193f2858ab6144f16452e5e2
 from __future__ import annotations
 from solidthon.runtime import TransactionManager
 from solidthon.system import system
@@ -2768,7 +2768,36 @@ try:
                     if h >= 2**63:
                         h -= 2**64
                     left = h
-            res = super()._op_internal(fx, left, right)
+            if isinstance(left, ps.DF) and isinstance(right, ps.DF):
+                l_types = [str(t) for t in left.types]
+                r_types = [str(t) for t in right.types]
+                if l_types != r_types and len(l_types) > 1 and len(r_types) > 1:
+                    lw = _infer_df_width(left)
+                    rw = _infer_df_width(right)
+                    if (lw == rw and lw > 1) or lw == 1 or rw == 1:
+                        _new_id = left.ctx.get_next_id()
+                        left.mk_node(_new_id)
+                        right.mk_node(_new_id)
+                        inputs = [left.id, right.id]
+                        base_type = (
+                            left.types[0] if left.types
+                            else (right.types[0] if right.types else torch.float32)
+                        )
+                        out_w = max(lw, rw)
+                        res = DataFrame(
+                            ctx=left.ctx,
+                            cols=[f'{_new_id}_c{i}' for i in range(out_w)],
+                            types=[base_type] * out_w,
+                            db_name=left.db_name,
+                            prev_ops=ps.IRNode(target_id=_new_id, op_type='binary_op', func_name=fx, inputs=inputs),
+                            id=_new_id,
+                        )
+                    else:
+                        res = super()._op_internal(fx, left, right)
+                else:
+                    res = super()._op_internal(fx, left, right)
+            else:
+                res = super()._op_internal(fx, left, right)
             out_shape, out_width = _broadcast_op_meta(left, right)
             if out_width > 1 and (isinstance(res, Series) or len(getattr(res, 'cols', []) or []) != out_width):
                 base_type = (
