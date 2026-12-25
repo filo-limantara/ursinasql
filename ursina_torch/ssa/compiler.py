@@ -42,6 +42,17 @@ try:
             return f"{cols[0]}:{cols[-1] + 1}"
         return "[" + ", ".join(str(c) for c in cols) + "]"
 
+    def _render_const_literal(obj):
+        if isinstance(obj, torch.Tensor):
+            if obj.ndim == 0:
+                return f'torch.tensor({repr(obj.item())}, dtype={obj.dtype})'
+            if obj.numel() <= 1024:
+                return f'torch.tensor({repr(obj.detach().cpu().tolist())}, dtype={obj.dtype})'
+        r = repr(obj)
+        if r.startswith('tensor('):
+            return 'torch.' + r
+        return r
+
     def _infer_node_width(uid, ops_log, hash_table, memo):
         if not isinstance(uid, str):
             return 1
@@ -195,10 +206,7 @@ try:
         def _resolve(uid, col_slice=None):
             uid = _uid_of(uid)
             if not isinstance(uid, str):
-                r = repr(uid)
-                if r.startswith('tensor('):
-                    r = 'torch.' + r
-                return (r, True)
+                return (_render_const_literal(uid), True)
             if uid.endswith(']') and '[' in uid:
                 uid = uid[:uid.find('[')]
             key = (uid, tuple(col_slice) if col_slice is not None else None)
@@ -1337,10 +1345,7 @@ try:
                 if not isinstance(uid, str):
                     if hasattr(uid, 'id'):
                         return get_rendered_input(uid.id)
-                    r = repr(uid)
-                    if r.startswith('tensor('):
-                        return 'torch.' + r
-                    return r
+                    return _render_const_literal(uid)
                 if uid.endswith(']') and '[' in uid:
                     uid = uid[:uid.find('[')]
                 if uid in mapped_ids:
@@ -1632,7 +1637,8 @@ try:
                 if ir.func_name in ['one_hot', 'torch.nn.functional.one_hot', 'F.one_hot', 'onehot']:
                     num_classes = ir.params.get('num_classes', -1)
                     kw = f', num_classes={num_classes}' if (num_classes is not None and num_classes != -1) else ''
-                    return f'{comment}_inp_{target} = {inputs[0]}.squeeze(-1) if ({inputs[0]}.ndim > 1 and {inputs[0]}.shape[-1] == 1) else {inputs[0]}\n        {target} = F.one_hot(_inp_{target}.long(){kw}).float()'
+                    raw_alias = f'\n        _raw_{target} = {target}' if needs_raw_out else ''
+                    return f'{comment}_inp_{target} = {inputs[0]}.squeeze(-1) if ({inputs[0]}.ndim > 1 and {inputs[0]}.shape[-1] == 1) else {inputs[0]}\n        {target} = F.one_hot(_inp_{target}.long(){kw}).float(){raw_alias}'
                 if ir.func_name in ['cross_entropy', 'torch.nn.functional.cross_entropy', 'stable_cross_entropy']:
                     in0, in1 = inputs[0], inputs[1]
                     return f'''{comment}__tgt_{target} = {in1}.squeeze(1) if ({in1}.ndim == 2 and {in1}.shape[1] == 1) else {in1}

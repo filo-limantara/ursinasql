@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "UrsinaSQL"
 message: "If you use UrsinaSQL in academic or engineering work, please cite both this software release and the accompanying Zenodo papers/replication bundle."
 type: software
-version: "0.1.1"
-date-released: "2026-12-17"
+version: "0.1.2"
+date-released: "2026-12-25"
 authors:
   - family-names: "Limantara"
     given-names: "Filo"

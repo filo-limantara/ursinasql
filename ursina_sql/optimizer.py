@@ -656,19 +656,20 @@ class SqlglotAffine:
     def sub(self, other: "SqlglotAffine") -> "SqlglotAffine":
         return self.add(other.scale(-1.0))
 
-    def to_sqlglot(self, round_digits: Optional[int] = 4) -> exp.Expression:
+    def to_sqlglot(self, round_digits: Optional[int] = None) -> exp.Expression:
         """
         Reconstructs the minimal canonical SQL expression from affine components.
         Produces human-readable operator sequences (e.g. `b - c1 * col1 - c2 * col2`).
         Preserves zero-multiplied terms (`0.0 * col`) for any column/term with `requires_grad=True`.
         """
         b = round(self.intercept, round_digits) if round_digits is not None else self.intercept
+        eps_drop = 1e-6 if round_digits is not None else 1e-12
 
         active_slopes: List[Tuple[str, float]] = []
         zero_grad_slopes: List[str] = []
         for col, s in self.slopes.items():
             r_s = round(s, round_digits) if round_digits is not None else s
-            if abs(r_s) >= 1e-6:
+            if abs(r_s) >= eps_drop:
                 active_slopes.append((col, r_s))
             elif self._col_requires_grad(col):
                 zero_grad_slopes.append(col)
@@ -677,7 +678,7 @@ class SqlglotAffine:
         zero_grad_nl: List[Any] = []
         for w, node in self.non_linear_terms:
             r_w = round(w, round_digits) if round_digits is not None else w
-            if abs(r_w) >= 1e-6:
+            if abs(r_w) >= eps_drop:
                 active_nl.append((r_w, node))
             elif self._nl_requires_grad(node):
                 zero_grad_nl.append(node)
@@ -688,20 +689,20 @@ class SqlglotAffine:
 
         terms: List[Tuple[str, exp.Expression]] = []
 
-        if abs(b) >= 1e-6:
+        if abs(b) >= eps_drop:
             if b > 0:
                 terms.append(("+", exp.Literal.number(b)))
             else:
-                terms.append(("-", exp.Literal.number(round(abs(b), round_digits) if round_digits else abs(b))))
+                terms.append(("-", exp.Literal.number(round(abs(b), round_digits) if round_digits is not None else abs(b))))
 
         for col, s in active_slopes:
             col_node = exp.to_column(col)
             if s > 0:
-                t = col_node if abs(s - 1.0) < 1e-6 else exp.Mul(this=exp.Literal.number(s), expression=col_node)
+                t = col_node if abs(s - 1.0) < eps_drop else exp.Mul(this=exp.Literal.number(s), expression=col_node)
                 terms.append(("+", t))
             else:
                 abs_s = round(abs(s), round_digits) if round_digits is not None else abs(s)
-                t = col_node if abs(abs_s - 1.0) < 1e-6 else exp.Mul(this=exp.Literal.number(abs_s), expression=col_node)
+                t = col_node if abs(abs_s - 1.0) < eps_drop else exp.Mul(this=exp.Literal.number(abs_s), expression=col_node)
                 terms.append(("-", t))
 
         for col in zero_grad_slopes:
@@ -710,11 +711,11 @@ class SqlglotAffine:
 
         for w, node in active_nl:
             if w > 0:
-                t = node if abs(w - 1.0) < 1e-6 else exp.Mul(this=exp.Literal.number(w), expression=node)
+                t = node if abs(w - 1.0) < eps_drop else exp.Mul(this=exp.Literal.number(w), expression=node)
                 terms.append(("+", t))
             else:
                 abs_w = round(abs(w), round_digits) if round_digits is not None else abs(w)
-                t = node if abs(abs_w - 1.0) < 1e-6 else exp.Mul(this=exp.Literal.number(abs_w), expression=node)
+                t = node if abs(abs_w - 1.0) < eps_drop else exp.Mul(this=exp.Literal.number(abs_w), expression=node)
                 terms.append(("-", t))
 
         for node in zero_grad_nl:
@@ -749,7 +750,7 @@ class SqlglotAffine:
 
 def to_affine(
     node: Any,
-    round_digits: Optional[int] = 4,
+    round_digits: Optional[int] = None,
     grad_symbols: Optional[Set[str]] = None,
     grad_tables: Optional[Set[str]] = None,
 ) -> SqlglotAffine:
@@ -867,7 +868,7 @@ def to_affine(
 
 def simplify_expression(
     node: Any,
-    round_digits: Optional[int] = 4,
+    round_digits: Optional[int] = None,
     grad_symbols: Optional[Set[str]] = None,
     grad_tables: Optional[Set[str]] = None,
 ) -> Any:
@@ -1081,7 +1082,7 @@ def simplify_expression(
 
 def optimize_sqlglot_ast(
     tree: exp.Expression,
-    round_digits: Optional[int] = 4,
+    round_digits: Optional[int] = None,
     context: Optional[Any] = None,
     grad_vars: Optional[Iterable[str]] = None,
     _grad_symbols: Optional[Set[str]] = None,
@@ -1285,7 +1286,7 @@ def verify_roundtrip_fidelity(
 
 def optimize_query_sql(
     sql_or_ast: Union[str, Any],
-    round_digits: Optional[int] = 4,
+    round_digits: Optional[int] = None,
     context: Optional[Any] = None,
     grad_vars: Optional[Iterable[str]] = None,
 ) -> OptimizedQueryResult:

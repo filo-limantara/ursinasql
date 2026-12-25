@@ -761,6 +761,8 @@ class SQLGlotPPTranspiler:
         return res
 
     def walk_neg(self, node, source_var):
+        if isinstance(node.this, exp.Literal) and node.this.is_number:
+            return f"(-{node.this.name})"
         a = self.walk(node.this, source_var)
         if source_var == "lambda": return f"(-{a})"
         res = self.get_unique_id('neg')

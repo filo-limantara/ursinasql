@@ -184,15 +184,15 @@ monotonic_out = mmft(x_input)
 print("Monotonic Prediction:\n", monotonic_out)
 ```
 
-#### 2.6 Release v0.1.1 PyPI Install, Offline Wheel Bundle, Documentation & Preprints
+#### 2.6 Release v0.1.2 PyPI Install, Offline Wheel Bundle, Documentation & Preprints
 
 Install directly via PyPI:
 
 ```bash
-pip install ursinasql==0.1.1
+pip install ursinasql==0.1.2
 ```
 
-Or install the self-contained 6-wheel `v0.1.1` offline bundle from [GitHub Releases v0.1.1](https://github.com/filo-limantara/ursinasql/releases/tag/v0.1.1) and verify cryptographic integrity first:
+Or install the self-contained 6-wheel `v0.1.2` offline bundle from [GitHub Releases v0.1.2](https://github.com/filo-limantara/ursinasql/releases/tag/v0.1.2) and verify cryptographic integrity first:
 
 ```bash
 # 1. Verify wheel checksums against the release SHA256SUMS.txt ledger
@@ -202,10 +202,10 @@ sha256sum -c SHA256SUMS.txt
 pip install --no-deps \
   solidthon-0.1.0-py3-none-any.whl \
   solidtm-0.1.0-py3-none-any.whl \
-  ursinas_core-0.1.1-py3-none-any.whl \
-  ursina_torch-0.1.1-py3-none-any.whl \
+  ursinas_core-0.1.2-py3-none-any.whl \
+  ursina_torch-0.1.2-py3-none-any.whl \
   ursirag-0.2.0-py3-none-any.whl \
-  ursinasql-0.1.1-py3-none-any.whl
+  ursinasql-0.1.2-py3-none-any.whl
 ```
 
 * **Documentation (Dual-Mode):** [User Reference](https://ursinasql-docs.pages.dev/) | [LLM Compact Context (`llms.txt`)](https://ursinasql-docs.pages.dev/llms.txt) | [Full Language Manual (`llms-full.txt`)](https://ursinasql-docs.pages.dev/llms-full.txt)
